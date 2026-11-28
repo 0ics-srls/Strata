@@ -65,3 +65,10 @@ kernel void k_small(device const float* x [[buffer(0)]], device float* y [[buffe
                     uint gid [[thread_position_in_grid]]) {
     if (gid < 2560) y[gid] = x[gid] * 0.5f + y[gid];
 }
+
+// 0ics: one step of graph_modes_test's dependent chain: out = in * 3 + step
+kernel void k_chain_step(device const uint* in [[buffer(0)]], device uint* out [[buffer(1)]],
+                         constant uint& step [[buffer(2)]], constant uint& n [[buffer(3)]],
+                         uint gid [[thread_position_in_grid]]) {
+    if (gid < n) out[gid] = in[gid] * 3u + step;
+}

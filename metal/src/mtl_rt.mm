@@ -623,8 +623,50 @@ void require_fit(const Pipeline& p, uint32_t threads, const char* where) {
     std::exit(6);
 }
 
+// 0ics: defined outside the DS4 guard, run_graph uses it too (STRATA_METAL_SPIN).
+// Waiting for a committed command buffer: spin on its status for a while (the thread wake of waitUntilCompleted costs
+// ~1 ms a wait; the decode token waits ~100 times), then block.  DS4_NO_SPIN=1: always block.
+static void wait_spin(id<MTLCommandBuffer> cb) {
+    static const bool no_spin = std::getenv("DS4_NO_SPIN") != nullptr;
+    static const double budget = std::getenv("DS4_SPIN_US") ? std::atof(std::getenv("DS4_SPIN_US")) * 1e-6 : 20e-3;
+    if (!no_spin) {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (cb.status < MTLCommandBufferStatusCompleted) {
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > budget) break;
+        }
+    }
+    if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+}
+
+// 0ics: STRATA_METAL_UNTRACKED=1 - the buffers this runtime makes carry no hazard tracking: every dependent dispatch
+// of a graph is behind an explicit memory barrier already (Dispatch::barrier), so Metal's own tracking only adds work
+static MTLResourceOptions buffer_options() {
+    static const bool untracked = std::getenv("STRATA_METAL_UNTRACKED") && std::string(std::getenv("STRATA_METAL_UNTRACKED")) == "1";
+    return untracked ? (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked) : MTLResourceStorageModeShared;
+}
+
+static bool g_spin_wait = std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "1";
+void Context::set_spin(bool on) { g_spin_wait = on; }
+
+Buffer Context::alloc_untracked(size_t bytes) {
+    id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes
+                                            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    if (!b) {
+        std::fprintf(stderr, "mtl: alloc %zu failed\n", bytes);
+        std::exit(4);
+    }
+    std::memset([b contents], 0, bytes);
+    rs_keep(*impl_, b);
+    allocated_ += bytes;
+    Buffer r;
+    r.handle = (__bridge_retained void*)b;
+    r.ptr = [b contents];
+    r.bytes = bytes;
+    return r;
+}
+
 Buffer Context::alloc(size_t bytes) {
-    id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:buffer_options()];
     if (!b) {
         std::fprintf(stderr, "mtl: alloc %zu failed\n", bytes);
         std::exit(4);
@@ -660,7 +702,7 @@ Buffer Context::wrap(void* p, size_t bytes, size_t max_span) {
     for (size_t base = 0; base < bytes; base += r.stride) {
         const size_t len = std::min(maxlen, (bytes - base + pg - 1) / pg * pg);
         id<MTLBuffer> b = [impl_->dev newBufferWithBytesNoCopy:(uint8_t*) p + base length:len
-                                                        options:MTLResourceStorageModeShared deallocator:nil];
+                                                        options:buffer_options() deallocator:nil];
         if (!b) {
             std::fprintf(stderr, "mtl: wrap chunk %zu+%zu failed\n", base, len);
             std::exit(4);
@@ -705,7 +747,7 @@ Buffer Context::wrap(void* p, size_t bytes) {
     if (std::getenv("DS4_WRAP_LOG"))   // debugging: a wrap that is not inside one runtime allocation gets a second GPU mapping of the pages
         std::fprintf(stderr, "mtl: wrap FALLBACK p=%p bytes=%zu alloc_remaining=%zu\n", p, bytes, ds4_gpu_alloc_remaining ? ds4_gpu_alloc_remaining(p) : (size_t) 0);
 #endif
-    id<MTLBuffer> b = [impl_->dev newBufferWithBytesNoCopy:p length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+    id<MTLBuffer> b = [impl_->dev newBufferWithBytesNoCopy:p length:bytes options:buffer_options() deallocator:nil];
     if (!b) {
         std::fprintf(stderr, "mtl: wrap %zu failed\n", bytes);
         std::exit(4);
@@ -869,19 +911,6 @@ void Context::split_runs() {
     impl_->def_n = 0;
 }
 
-// Waiting for a committed command buffer: spin on its status for a while (the thread wake of waitUntilCompleted costs
-// ~1 ms a wait; the decode token waits ~100 times), then block.  DS4_NO_SPIN=1: always block.
-static void wait_spin(id<MTLCommandBuffer> cb) {
-    static const bool no_spin = std::getenv("DS4_NO_SPIN") != nullptr;
-    static const double budget = std::getenv("DS4_SPIN_US") ? std::atof(std::getenv("DS4_SPIN_US")) * 1e-6 : 20e-3;
-    if (!no_spin) {
-        const auto t0 = std::chrono::steady_clock::now();
-        while (cb.status < MTLCommandBufferStatusCompleted) {
-            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > budget) break;
-        }
-    }
-    if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
-}
 
 void* Context::mark() {
     std::lock_guard<std::recursive_mutex> lk_(impl_->mu);
@@ -1099,7 +1128,8 @@ double Context::run_graph(const std::vector<Dispatch>& ds) {
         last_encode_s = std::chrono::duration<double>(te - tw0).count();
         const double tc = CFAbsoluteTimeGetCurrent();
         [cb commit];
-        [cb waitUntilCompleted];
+        if (g_spin_wait) wait_spin(cb);
+        else [cb waitUntilCompleted];
         last_wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);

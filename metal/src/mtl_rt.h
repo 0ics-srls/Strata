@@ -109,6 +109,12 @@ public:
     Pipeline pipeline(int lib, const std::string& fn, const Constants& c = {});
 
     Buffer alloc(size_t bytes);                  // shared storage, zeroed
+    // 0ics: alloc without Metal's hazard tracking (the graph's own barriers order the dispatches);
+    // STRATA_METAL_UNTRACKED=1 (read once) makes alloc and the wraps untracked too
+    Buffer alloc_untracked(size_t bytes);
+    // 0ics: run_graph waits by spinning on the command buffer's status (wait_spin) instead of waitUntilCompleted;
+    // the default comes from STRATA_METAL_SPIN=1 (read once)
+    void set_spin(bool on);
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
     // the same, also when bytes > maxBufferLength: then overlapping chunks, each holding any range of up to
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)
