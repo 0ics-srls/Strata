@@ -1283,6 +1283,12 @@ inline uint ink_ord(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+// a candidate position to its block: the first T * 16 are the blocks of the chosen superblocks (ascending), the rest
+// the blocks past the last complete superblock
+inline int ink_hier_blk(device const int* cand_row, int T, int nsbc, int p) {
+    return p < T * 16 ? cand_row[p >> 4] * 16 + (p & 15) : nsbc * 16 + (p - T * 16);
+}
+
 // the inverse of ink_ord
 inline float ink_unord(uint o) {
     return as_type<float>((o & 0x80000000u) ? (o & 0x7FFFFFFFu) : ~o);
@@ -1315,17 +1321,23 @@ inline uint ink_tg_sum_u(uint x, threadgroup uint* sh, uint tid) {
 // grid (M, 8 KV heads), 1024 threads. Rows whose cache has no more than sel_k blocks before the tail read densely
 // (ink_relpos_gqa_splitk checks the same condition) and are skipped here.
 // Q8 (0ics INK_METAL_SPARSE_Q8=1, ink_kv_block_bounds8): c in int8 and r in uint8, a float2 of scales per block and head.
-template <bool Q8, bool REG, bool SPLIT = false>
+template <bool Q8, bool REG, bool SPLIT = false, bool HIER = false>
 static inline void sparse_select_body(
     device const float* q_buf, device const uchar* bnd_c, device const uchar* bnd_r, device const float2* bnd_s,
     device const int* slot_ids, device const int* pos_buf, device float* raw, device float* vote, device int* sel,
     constant InkSparseArgs& A, uint2 tgp, uint tid, threadgroup float* sh_max, threadgroup uint* sh_u,
-    device uint* mx = nullptr) {
+    device uint* mx = nullptr, device const int* cand = nullptr, int tcap = 0) {
     const int m = int(tgp.x), kh = int(tgp.y);
     const uint sg = tid / 32, lane = tid % 32;
     const int qpos = pos_buf[m];
     const int nbf = (qpos + 1 - A.tail) / 16;
     if (nbf <= A.sel_k) return;
+    // HIER: the votes are over candidate positions (ink_sparse_raw8_c): the blocks of the T chosen superblocks, then
+    // the blocks past the last complete superblock
+    const int nsbc = nbf / 16;
+    const int Tsb = HIER ? min(nsbc, tcap) : 0;
+    const int nsel = HIER ? (Tsb * 16 + (nbf - nsbc * 16)) : nbf;
+    device const int* cand_row = HIER ? (cand + ((size_t)m * INK_NKV + kh) * (size_t)tcap) : nullptr;
     const int slot = slot_ids[m];
     const int h0 = kh * 3;
     const float4 q0 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 0) * INK_HD))[lane];
@@ -1371,8 +1383,8 @@ static inline void sparse_select_body(
     }
 
     // 2. a block is worth what it is to the head that wants it most; contiguous ranges per thread (order of output)
-    const int per = (nbf + 1023) / 1024;
-    const int r0 = min(nbf, int(tid) * per), r1 = min(nbf, r0 + per);
+    const int per = (nsel + 1023) / 1024;
+    const int r0 = min(nsel, int(tid) * per), r1 = min(nsel, r0 + per);
     const uint K = uint(A.sel_k);
     device int* sel_row = sel + ((size_t)m * INK_NKV + kh) * (size_t)A.sel_k;
     if (REG && per <= 32) {
@@ -1410,7 +1422,7 @@ static inline void sparse_select_body(
             const uint u = v[j];
             if (u > T || (u == T && u != 0u && eq_seen < eq_take)) {
                 if (u == T) ++eq_seen;
-                sel_row[at++] = r0 + j;
+                sel_row[at++] = HIER ? ink_hier_blk(cand_row, Tsb, nsbc, r0 + j) : r0 + j;
             }
         }
         return;
@@ -1450,7 +1462,7 @@ static inline void sparse_select_body(
         const uint u = ink_ord(vote_row[b]);
         if (u > T || (u == T && eq_seen < eq_take)) {
             if (u == T) ++eq_seen;
-            sel_row[at++] = b;
+            sel_row[at++] = HIER ? ink_hier_blk(cand_row, Tsb, nsbc, b) : b;
         }
     }
 }
@@ -1630,6 +1642,241 @@ kernel void ink_sparse_select_s(
     threadgroup uint sh_u[33];
     sparse_select_body<false, true, true>(q_buf, nullptr, nullptr, nullptr, slot_ids, pos_buf, raw, vote, sel, A, tgp, tid,
                                           sh_max, sh_u, mx);
+}
+
+// 0ics INK_METAL_SPARSE_HIER=R (tuned, 8-bit bounds): a two-level selection. Superblocks of 16 blocks (256 keys) keep
+// the union of their blocks' boxes (ink_sb_bounds8: an upper bound of every block bound inside), the selection keeps
+// the R * sel_k / 16 superblocks of highest vote (ink_sparse_sb_select), reads the block bounds of those only
+// (ink_sparse_raw8_c) and takes the sel_k blocks among them (ink_sparse_select_c).
+struct InkHierArgs {
+    int sel_k;
+    int tail;
+    int nblk_stride;
+    int nsb_stride;
+    int tcap;        // R * ceil(sel_k / 16): superblocks kept
+    int raw_stride;
+    int slot;        // ink_sb_bounds8 only
+    int sb0;         // ink_sb_bounds8 only: the first superblock
+};
+
+// grid (superblocks, 8 KV heads), 128 threads: the box of the 16 blocks of a superblock, in the 8-bit form of
+// ink_kv_block_bounds8 (c rounded, r grown by c's error and rounded up)
+kernel void ink_sb_bounds8(
+    device const char* bnd_c   [[buffer(0)]],
+    device const uchar* bnd_r  [[buffer(1)]],
+    device const float2* bnd_s [[buffer(2)]],
+    device char* sb_c          [[buffer(3)]],
+    device uchar* sb_r         [[buffer(4)]],
+    device float2* sb_s        [[buffer(5)]],
+    constant InkHierArgs& H    [[buffer(6)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[4];
+    const int sb = H.sb0 + int(tgp.x), kh = int(tgp.y);
+    const uint sg = tid / 32, lane = tid % 32;
+    float lo = INFINITY, hi = -INFINITY;
+    for (int j = 0; j < 16; ++j) {
+        const size_t hb = ((size_t)H.slot * H.nblk_stride + (size_t)sb * 16 + j) * INK_NKV + kh;
+        const float2 sc = bnd_s[hb];
+        const float c = float(bnd_c[hb * INK_HD + tid]) * sc.x, r = float(bnd_r[hb * INK_HD + tid]) * sc.y;
+        lo = min(lo, c - r);
+        hi = max(hi, c + r);
+    }
+    const float c = (hi + lo) * 0.5f, r = (hi - lo) * 0.5f;
+    float mc = simd_max(abs(c));
+    if (lane == 0) sh[sg] = mc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mc = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scc = max(mc, 1e-20f) / 127.0f;
+    const float cq = clamp(rint(c / scc), -127.0f, 127.0f);
+    const float rr = r + abs(c - cq * scc);
+    float mr = simd_max(rr);
+    if (lane == 0) sh[sg] = mr;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mr = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
+    const float scr = max(mr, 1e-20f) * (1.0f / 254.0f);
+    const float rq = min(255.0f, ceil(rr / scr));
+    const size_t ho = ((size_t)H.slot * H.nsb_stride + sb) * INK_NKV + kh;
+    sb_c[ho * INK_HD + tid] = char(int(cq));
+    sb_r[ho * INK_HD + tid] = uchar(int(rq));
+    if (tid == 0) sb_s[ho] = float2(scc, scr);
+}
+
+// grid (M, 8 KV heads), 1024 threads: the votes of the complete superblocks (as the blocks' votes: the bound of the
+// head that wants it most, against that head's maximum; superblock 0 always), the T of highest vote, ascending
+kernel void ink_sparse_sb_select(
+    device const float* q_buf   [[buffer(0)]],
+    device const uchar* sb_c    [[buffer(1)]],
+    device const uchar* sb_r    [[buffer(2)]],
+    device const float2* sb_s   [[buffer(3)]],
+    device const int* slot_ids  [[buffer(4)]],
+    device const int* pos_buf   [[buffer(5)]],
+    device float* sbraw         [[buffer(6)]],  // [32, 8, 3, nsb_stride]
+    device int* cand            [[buffer(7)]],  // [32, 8, tcap]
+    constant InkHierArgs& H     [[buffer(8)]],
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_max[96];
+    threadgroup uint sh_u[33];
+    const int m = int(tgp.x), kh = int(tgp.y);
+    const uint sg = tid / 32, lane = tid % 32;
+    const int nbf = (pos_buf[m] + 1 - H.tail) / 16;
+    if (nbf <= H.sel_k) return;
+    const int nsbc = nbf / 16;
+    const int T = min(nsbc, H.tcap);
+    device int* cand_row = cand + ((size_t)m * INK_NKV + kh) * (size_t)H.tcap;
+    if (T == nsbc) {   // every superblock is a candidate
+        for (int i = int(tid); i < nsbc; i += 1024) cand_row[i] = i;
+        return;
+    }
+    const int slot = slot_ids[m];
+    const int h0 = kh * 3;
+    const float4 q0 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 0) * INK_HD))[lane];
+    const float4 q1 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 1) * INK_HD))[lane];
+    const float4 q2 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 2) * INK_HD))[lane];
+    const float4 a0 = abs(q0), a1 = abs(q1), a2 = abs(q2);
+    device float* raw_row = sbraw + ((size_t)m * INK_NKV + kh) * 3 * (size_t)H.nsb_stride;
+    float mx0 = -INFINITY, mx1 = -INFINITY, mx2 = -INFINITY;
+    const size_t bbase = ((size_t)slot * H.nsb_stride) * INK_NKV + kh;
+    for (int b = int(sg); b < nsbc; b += 32) {
+        const size_t hb = bbase + (size_t)b * INK_NKV, o = hb * INK_HD;
+        const float2 sc = sb_s[hb];
+        const float4 c4 = float4(((device const char4*)(sb_c + o))[lane]) * sc.x;
+        const float4 r4 = float4(((device const uchar4*)(sb_r + o))[lane]) * sc.y;
+        const float s0 = simd_sum(dot(q0, c4) + dot(a0, r4));
+        const float s1 = simd_sum(dot(q1, c4) + dot(a1, r4));
+        const float s2 = simd_sum(dot(q2, c4) + dot(a2, r4));
+        if (lane == 0) {
+            raw_row[b] = s0;
+            raw_row[H.nsb_stride + b] = s1;
+            raw_row[2 * H.nsb_stride + b] = s2;
+        }
+        mx0 = max(mx0, s0); mx1 = max(mx1, s1); mx2 = max(mx2, s2);
+    }
+    if (lane == 0) { sh_max[sg] = mx0; sh_max[32 + sg] = mx1; sh_max[64 + sg] = mx2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    float M0 = -INFINITY, M1 = -INFINITY, M2 = -INFINITY;
+    for (int i = 0; i < 32; ++i) { M0 = max(M0, sh_max[i]); M1 = max(M1, sh_max[32 + i]); M2 = max(M2, sh_max[64 + i]); }
+    const int per = (nsbc + 1023) / 1024;   // <= 4 up to 1M keys
+    const int r0 = min(nsbc, int(tid) * per), r1 = min(nsbc, r0 + per);
+    uint v[4];
+    for (int jj = 0; jj < 4; ++jj) {
+        const int b = r0 + jj;
+        uint u = 0u;
+        if (b < r1) {
+            const float x = max(max(raw_row[b] - M0, raw_row[H.nsb_stride + b] - M1), raw_row[2 * H.nsb_stride + b] - M2);
+            u = ink_ord(b == 0 ? 1e30f : x);
+        }
+        v[jj] = u;
+    }
+    const uint K = uint(T);
+    uint Tt = 0u;
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint candv = Tt | (1u << uint(bit));
+        uint cnt = 0u;
+        for (int jj = 0; jj < 4; ++jj) cnt += (v[jj] >= candv) ? 1u : 0u;
+        if (ink_tg_sum_u(cnt, sh_u, tid) >= K) Tt = candv;
+    }
+    uint n_gt = 0u, n_eq = 0u;
+    for (int jj = 0; jj < 4; ++jj) { n_gt += (v[jj] > Tt) ? 1u : 0u; n_eq += (v[jj] == Tt) ? 1u : 0u; }
+    uint gt_tot;
+    (void)ink_tg_scan(n_gt, sh_u, tid, &gt_tot);
+    uint eq_tot;
+    const uint eq_pre = ink_tg_scan(n_eq, sh_u, tid, &eq_tot);
+    const uint need = K - min(K, gt_tot);
+    const uint eq_take = (eq_pre >= need) ? 0u : min(n_eq, need - eq_pre);
+    uint out_tot;
+    uint at = ink_tg_scan(n_gt + eq_take, sh_u, tid, &out_tot);
+    uint eq_seen = 0u;
+    for (int jj = 0; jj < 4 && at < K; ++jj) {
+        const uint u = v[jj];
+        if (u > Tt || (u == Tt && u != 0u && eq_seen < eq_take)) {
+            if (u == Tt) ++eq_seen;
+            cand_row[at++] = r0 + jj;
+        }
+    }
+}
+
+// grid (candidate positions / 256, 8 KV heads, M), 256 threads: ink_sparse_raw8 over the candidate positions
+kernel void ink_sparse_raw8_c(
+    device const float* q_buf   [[buffer(0)]],
+    device const uchar* bnd_c   [[buffer(1)]],
+    device const uchar* bnd_r   [[buffer(2)]],
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],
+    device atomic_uint* mx      [[buffer(6)]],
+    constant InkSparseArgs& A   [[buffer(7)]],
+    device const float2* bnd_s  [[buffer(8)]],
+    device const int* cand      [[buffer(9)]],
+    constant int& tcap          [[buffer(10)]],
+    uint3 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[24];
+    const int m = int(tgp.z), kh = int(tgp.y);
+    const uint sg = tid / 32, lane = tid % 32;
+    const int nbf = (pos_buf[m] + 1 - A.tail) / 16;
+    if (nbf <= A.sel_k) return;
+    const int nsbc = nbf / 16;
+    const int T = min(nsbc, tcap);
+    const int L = T * 16 + (nbf - nsbc * 16);
+    const int j0 = int(tgp.x) * 256;
+    if (j0 >= L) return;
+    const int j1 = min(L, j0 + 256);
+    device const int* cand_row = cand + ((size_t)m * INK_NKV + kh) * (size_t)tcap;
+    const int slot = slot_ids[m];
+    const int h0 = kh * 3;
+    const float4 q0 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 0) * INK_HD))[lane];
+    const float4 q1 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 1) * INK_HD))[lane];
+    const float4 q2 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 2) * INK_HD))[lane];
+    const float4 a0 = abs(q0), a1 = abs(q1), a2 = abs(q2);
+    device float* raw_row = raw + ((size_t)m * INK_NKV + kh) * 3 * (size_t)A.raw_stride;
+    float mx0 = -INFINITY, mx1 = -INFINITY, mx2 = -INFINITY;
+    const size_t bbase = ((size_t)slot * A.nblk_stride) * INK_NKV + kh;
+    for (int jp = j0 + int(sg); jp < j1; jp += 8) {
+        const int b = ink_hier_blk(cand_row, T, nsbc, jp);
+        const size_t hb = bbase + (size_t)b * INK_NKV, o = hb * INK_HD;
+        const float2 sc = bnd_s[hb];
+        const float4 c4 = float4(((device const char4*)(bnd_c + o))[lane]) * sc.x;
+        const float4 r4 = float4(((device const uchar4*)(bnd_r + o))[lane]) * sc.y;
+        const float s0 = simd_sum(dot(q0, c4) + dot(a0, r4));
+        const float s1 = simd_sum(dot(q1, c4) + dot(a1, r4));
+        const float s2 = simd_sum(dot(q2, c4) + dot(a2, r4));
+        if (lane == 0) {
+            raw_row[jp] = s0;
+            raw_row[A.raw_stride + jp] = s1;
+            raw_row[2 * A.raw_stride + jp] = s2;
+        }
+        mx0 = max(mx0, s0); mx1 = max(mx1, s1); mx2 = max(mx2, s2);
+    }
+    if (lane == 0) { sh[sg] = mx0; sh[8 + sg] = mx1; sh[16 + sg] = mx2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 3) {
+        float vv = -INFINITY;
+        for (int i = 0; i < 8; ++i) vv = max(vv, sh[tid * 8 + i]);
+        atomic_fetch_max_explicit(&mx[((size_t)m * INK_NKV + kh) * 3 + tid], ink_ord(vv), memory_order_relaxed);
+    }
+}
+
+// steps 2-4 over the candidate positions; the chosen positions written back as blocks, ascending
+kernel void ink_sparse_select_c(
+    device const float* q_buf   [[buffer(0)]],
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],
+    device float* vote          [[buffer(6)]],
+    device int* sel             [[buffer(7)]],
+    constant InkSparseArgs& A   [[buffer(8)]],
+    device uint* mx             [[buffer(10)]],
+    device const int* cand      [[buffer(11)]],
+    constant int& tcap          [[buffer(12)]],
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_max[96];
+    threadgroup uint sh_u[33];
+    sparse_select_body<false, true, true, true>(q_buf, nullptr, nullptr, nullptr, slot_ids, pos_buf, raw, vote, sel, A, tgp,
+                                                tid, sh_max, sh_u, mx, cand, tcap);
 }
 
 // ============================================================================

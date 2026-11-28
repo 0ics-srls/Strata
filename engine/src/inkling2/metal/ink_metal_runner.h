@@ -146,6 +146,11 @@ struct InkMetalRunner {
     bool sparse_q8 = false;
     mtl::Buffer b_sp_raw, b_sp_vote, b_sp_sel;
     mtl::Buffer b_sp_mx;   // 0ics tuned: [32, 8, 3] the maxima of step 1 (ink_sparse_raw*), the order of a float
+    // 0ics INK_METAL_SPARSE_HIER=R: superblock bounds per global visit (16 blocks each) and the candidate lists
+    int sparse_hier = 0, hier_tcap = 0, nsb_stride = 0;
+    std::vector<mtl::Buffer> sb_c, sb_r, sb_s;
+    mtl::Buffer b_sp_sbraw, b_sp_cand;
+    struct InkHierArgs { int32_t sel_k, tail, nblk_stride, nsb_stride, tcap, raw_stride, slot, sb0; };
     std::vector<int> bnd_upto;
     int sparse_keys_max = 0;  // the started budget: b_sp_sel holds its blocks
     bool set_sparse_keys(int keys) {
@@ -193,6 +198,7 @@ struct InkMetalRunner {
     mtl::Pipeline p_relpos_gqa, p_relpos_gqa_splitk, p_relpos_gqa_splitk_red, p_relpos_tree_gqa_splitk;
     mtl::Pipeline p_kv_block_bounds, p_sparse_select, p_kv_block_bounds8, p_sparse_select8, p_sparse_select_r, p_sparse_select8_r;
     mtl::Pipeline p_sparse_raw, p_sparse_raw8, p_sparse_select_s;
+    mtl::Pipeline p_sb_bounds8, p_sparse_sb_select, p_sparse_raw8_c, p_sparse_select_c;
     mtl::Pipeline p_router_topk8, p_router_topk8_plan_m1, p_router_topk8_plan_m8, p_softcap, p_argmax_rows;
 
     mtl::Pipeline p_dsp_mix, p_dsp_ctx_kv, p_dsp_ctx_kv_tree, p_dsp_ctx_kv_tree_commit, p_dsp_init_bf16, p_dsp_init_q8;
@@ -518,6 +524,10 @@ struct InkMetalRunner {
         p_sparse_raw          = cx->pipeline(lib_ops, "ink_sparse_raw");
         p_sparse_raw8         = cx->pipeline(lib_ops, "ink_sparse_raw8");
         p_sparse_select_s     = cx->pipeline(lib_ops, "ink_sparse_select_s");
+        p_sb_bounds8          = cx->pipeline(lib_ops, "ink_sb_bounds8");
+        p_sparse_sb_select    = cx->pipeline(lib_ops, "ink_sparse_sb_select");
+        p_sparse_raw8_c       = cx->pipeline(lib_ops, "ink_sparse_raw8_c");
+        p_sparse_select_c     = cx->pipeline(lib_ops, "ink_sparse_select_c");
         p_router_topk8        = cx->pipeline(lib_ops, "ink_router_topk8");
         p_router_topk8_plan_m1 = cx->pipeline(lib_ops, "ink_router_topk8_plan_m1");
         p_router_topk8_plan_m8 = cx->pipeline(lib_ops, "ink_router_topk8_plan_m8");
@@ -678,6 +688,32 @@ struct InkMetalRunner {
                     sparse_keys, sparse_blocks, kSparseTail, sparse_q8 ? "8-bit" : "f16", bnd_bytes_tot / 1073741824.0);
         }
         b_sp_sel = cx->alloc(32ul * c.n_kv * (size_t)std::max(1, sparse_blocks) * 4);
+        // 0ics INK_METAL_SPARSE_HIER=R (tuned, 8-bit bounds): keep R * sel_k / 16 superblocks, then the blocks in them
+        if (const char* eh = std::getenv("INK_METAL_SPARSE_HIER")) sparse_hier = std::max(0, std::atoi(eh));
+        if (sparse_hier > 0 && !(sparse_keys && tuned && sparse_q8)) {
+            fprintf(stderr, "[ink_metal] INK_METAL_SPARSE_HIER needs INK_METAL_SPARSE, INK_METAL_TUNED=1 and INK_METAL_SPARSE_Q8=1: off\n");
+            sparse_hier = 0;
+        }
+        if (sparse_hier > 0) {
+            hier_tcap = sparse_hier * ((sparse_blocks + 15) / 16);
+            nsb_stride = nblk_stride / 16 + 1;
+            sb_c.resize(c.n_visits);
+            sb_r.resize(c.n_visits);
+            sb_s.resize(c.n_visits);
+            size_t sbb_tot = 0;
+            for (int v = 0; v < c.n_visits; ++v) {
+                if (c.is_swa[c.phys_for_visit(v)]) continue;
+                const size_t sbb = (size_t)max_slots * nsb_stride * c.n_kv * c.head_dim;
+                sb_c[v] = cx->alloc(sbb);
+                sb_r[v] = cx->alloc(sbb);
+                sb_s[v] = cx->alloc((size_t)max_slots * nsb_stride * c.n_kv * 2 * sizeof(float));
+                sbb_tot += 2 * sbb;
+            }
+            b_sp_sbraw = cx->alloc(32ul * c.n_kv * 3ul * (size_t)nsb_stride * 4);
+            b_sp_cand = cx->alloc(32ul * c.n_kv * (size_t)hier_tcap * 4);
+            fprintf(stderr, "[ink_metal] sparse selection in two levels: %d superblocks of 256 keys kept (R=%d), %.2f GiB\n",
+                    hier_tcap, sparse_hier, sbb_tot / 1073741824.0);
+        }
 
         // Workspace buffers
         const size_t D = (size_t)c.hidden;
@@ -1695,6 +1731,19 @@ struct InkMetalRunner {
                         if (sparse_q8) db.args.push_back(mtl::Arg::B(bnd_s[visit]));
                         kv8_fix(db, visit, is_swa);
                         ds.push_back(std::move(db));
+                        // 0ics INK_METAL_SPARSE_HIER: the superblocks completed by these blocks (all 16 valid)
+                        const int sb0 = j.from / 16, sb1 = j.to / 16;
+                        if (sparse_hier > 0 && sb1 > sb0) {
+                            InkHierArgs ha{sparse_blocks, kSparseTail, nblk_stride, nsb_stride, hier_tcap, nblk_stride, j.slot, sb0};
+                            mtl::Dispatch dsb;
+                            dsb.barrier = true;
+                            dsb.p = &p_sb_bounds8;
+                            dsb.grid[0] = (uint32_t)(sb1 - sb0); dsb.grid[1] = (uint32_t)c.n_kv; dsb.tg[0] = 128;
+                            dsb.args = {mtl::Arg::B(bnd_c[visit]), mtl::Arg::B(bnd_r[visit]), mtl::Arg::B(bnd_s[visit]),
+                                        mtl::Arg::B(sb_c[visit]), mtl::Arg::B(sb_r[visit]), mtl::Arg::B(sb_s[visit]),
+                                        mtl::Arg::V(ha)};
+                            ds.push_back(std::move(dsb));
+                        }
                     }
                 }
             }
@@ -1788,7 +1837,39 @@ struct InkMetalRunner {
                             const bool sparse_here = !is_swa && sparse_keys && !sparse_off &&
                                                      (max_p + 1 - kSparseTail) / 16 > sparse_blocks;
                             static const bool sparse_split = [] { const char* e = std::getenv("INK_METAL_SPARSE_SPLIT"); return !(e && e[0] == '0'); }();
-                            if (sparse_here && tuned && sparse_split) {
+                            if (sparse_here && sparse_hier > 0) {
+                                // 0ics INK_METAL_SPARSE_HIER: superblocks, then the blocks of the kept ones, then sel_k
+                                InkSparseArgs sa{sparse_blocks, kSparseTail, nblk_stride, nblk_stride};
+                                InkHierArgs ha{sparse_blocks, kSparseTail, nblk_stride, nsb_stride, hier_tcap, nblk_stride, 0, 0};
+                                mtl::Dispatch dh;
+                                dh.p = &p_sparse_sb_select;
+                                dh.grid[0] = (uint32_t)M; dh.grid[1] = (uint32_t)c.n_kv; dh.tg[0] = 1024;
+                                dh.args = {mtl::Arg::B(b_q), mtl::Arg::B(sb_c[visit]), mtl::Arg::B(sb_r[visit]),
+                                           mtl::Arg::B(sb_s[visit]), mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
+                                           mtl::Arg::B(b_sp_sbraw), mtl::Arg::B(b_sp_cand), mtl::Arg::V(ha)};
+                                ds.push_back(std::move(dh));
+                                const int l_max = hier_tcap * 16 + 16;
+                                mtl::Dispatch dr;
+                                dr.p = &p_sparse_raw8_c;
+                                dr.grid[0] = (uint32_t)((l_max + 255) / 256); dr.grid[1] = (uint32_t)c.n_kv; dr.grid[2] = (uint32_t)M;
+                                dr.tg[0] = 256;
+                                dr.args = {mtl::Arg::B(b_q), mtl::Arg::B(bnd_c[visit]), mtl::Arg::B(bnd_r[visit]),
+                                           mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos), mtl::Arg::B(b_sp_raw),
+                                           mtl::Arg::B(b_sp_mx), mtl::Arg::V(sa), mtl::Arg::B(bnd_s[visit]),
+                                           mtl::Arg::B(b_sp_cand), mtl::Arg::V(hier_tcap)};
+                                ds.push_back(std::move(dr));
+                                mtl::Dispatch dsel;
+                                dsel.p = &p_sparse_select_c;
+                                dsel.grid[0] = (uint32_t)M; dsel.grid[1] = (uint32_t)c.n_kv; dsel.tg[0] = 1024;
+                                dsel.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_q), mtl::Arg::B(b_q),
+                                             mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos), mtl::Arg::B(b_sp_raw),
+                                             mtl::Arg::B(b_sp_vote), mtl::Arg::B(b_sp_sel), mtl::Arg::V(sa),
+                                             mtl::Arg::B(b_sp_mx), mtl::Arg::B(b_sp_mx), mtl::Arg::B(b_sp_cand),
+                                             mtl::Arg::V(hier_tcap)};
+                                ds.push_back(std::move(dsel));
+                                aa.sel_k = sparse_blocks;
+                                aa.tail = kSparseTail;
+                            } else if (sparse_here && tuned && sparse_split) {
                                 // 0ics tuned: step 1 over the whole GPU (a threadgroup per 256 blocks), then steps 2-4
                                 InkSparseArgs sa{sparse_blocks, kSparseTail, nblk_stride, nblk_stride};
                                 const int nbf_max = (max_p + 1 - kSparseTail) / 16;
