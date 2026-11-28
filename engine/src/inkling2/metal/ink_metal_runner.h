@@ -12,6 +12,7 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -138,7 +139,10 @@ struct InkMetalRunner {
     int sparse_blocks = 0;
     int nblk_stride = 0;
     std::vector<mtl::Buffer> bnd_c, bnd_r;
+    std::vector<mtl::Buffer> bnd_s;   // 0ics INK_METAL_SPARSE_Q8=1: the scales of the 8-bit bounds
+    bool sparse_q8 = false;
     mtl::Buffer b_sp_raw, b_sp_vote, b_sp_sel;
+    mtl::Buffer b_sp_mx;   // 0ics tuned: [32, 8, 3] the maxima of step 1 (ink_sparse_raw*), the order of a float
     std::vector<int> bnd_upto;
     int sparse_keys_max = 0;  // the started budget: b_sp_sel holds its blocks
     bool set_sparse_keys(int keys) {
@@ -162,9 +166,10 @@ struct InkMetalRunner {
     mtl::Pipeline p_mpp_moe_combine, p_mpp_prep_qr, p_mpp_relpos_gqa_pf;
 
     // Pipelines
-    mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
+    mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm, p_lin_bf16_mv4m;
     mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
-    mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
+    mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm, p_lin_f32_rowtg;
+    bool tuned = false;   // 0ics: INK_METAL_TUNED=1, the rewritten kernels (mixes, controller rows, ...)
     mtl::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
     mtl::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
     mtl::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
@@ -183,8 +188,9 @@ struct InkMetalRunner {
     mtl::Pipeline p_sconv4_tree, p_sconv4_attn_res_tree, p_sconv4_mlp_add_tree, p_sconv4_tree_commit;
     mtl::Pipeline p_qr_clip_tau, p_kv_store_f16, p_kv_store_tree_f16, p_kv_tree_commit_f16;
     mtl::Pipeline p_relpos_gqa, p_relpos_gqa_splitk, p_relpos_gqa_splitk_red, p_relpos_tree_gqa_splitk;
-    mtl::Pipeline p_kv_block_bounds, p_sparse_select;
-    mtl::Pipeline p_router_topk8, p_router_topk8_plan_m1, p_softcap, p_argmax_rows;
+    mtl::Pipeline p_kv_block_bounds, p_sparse_select, p_kv_block_bounds8, p_sparse_select8, p_sparse_select_r, p_sparse_select8_r;
+    mtl::Pipeline p_sparse_raw, p_sparse_raw8, p_sparse_select_s;
+    mtl::Pipeline p_router_topk8, p_router_topk8_plan_m1, p_router_topk8_plan_m8, p_softcap, p_argmax_rows;
 
     mtl::Pipeline p_dsp_mix, p_dsp_ctx_kv, p_dsp_ctx_kv_tree, p_dsp_ctx_kv_tree_commit, p_dsp_init_bf16, p_dsp_init_q8;
     mtl::Pipeline p_dsp_qk_rope, p_dsp_attn, p_dsp_swiglu;
@@ -271,6 +277,90 @@ struct InkMetalRunner {
     mtl::Buffer w_dsp_g_f16[3], w_dsp_u_f16[3], w_dsp_d_f16[3];
 
     double last_gpu_ms = 0.0;
+    int stepprof_calls = 0;
+
+    // 0ics: INK_METAL_STEPPROF=N profiles the N-th forward_batch: the graph is run up to the end of each barrier group
+    // (prefixes), the difference between two prefixes is that group's GPU time, split evenly among its dispatches and
+    // summed per kernel. Timing only: the prefixes run the step's writes again (the outputs of a profiled run are garbage).
+    void stepprof(const std::vector<mtl::Dispatch>& ds, int M) {
+        const size_t n = ds.size();
+        std::vector<size_t> gs;
+        for (size_t i = 0; i < n; ++i) if (i == 0 || ds[i].barrier) gs.push_back(i);
+        gs.push_back(n);
+        const size_t m = gs.size() - 1;
+        const char* er = std::getenv("INK_METAL_STEPPROF_REPS");
+        const int reps = er ? std::max(1, std::atoi(er)) : 5;
+        auto med = [&](size_t cnt, int k) {
+            std::vector<double> t;
+            for (int i = 0; i < k; ++i) t.push_back(1000.0 * cx->run_graph(ds, cnt));
+            std::sort(t.begin(), t.end());
+            return t[t.size() / 2];
+        };
+        for (int i = 0; i < 20; ++i) cx->run_graph(ds);
+        const double full = med(n, 9);
+        std::vector<std::vector<double>> tp(m + 1);
+        for (int r = 0; r < reps; ++r) {
+            const double sc = full / med(n, 3);
+            tp[0].push_back(sc * 1000.0 * cx->run_graph(ds, 0));
+            for (size_t j = 1; j <= m; ++j) tp[j].push_back(sc * 1000.0 * cx->run_graph(ds, gs[j]));
+        }
+        std::vector<double> t(m + 1);
+        for (size_t j = 0; j <= m; ++j) { std::sort(tp[j].begin(), tp[j].end()); t[j] = tp[j][tp[j].size() / 2]; }
+        struct Acc { double ms = 0; int count = 0; };
+        std::unordered_map<std::string, Acc> per;
+        for (size_t j = 1; j <= m; ++j) {
+            const double dt = t[j] - t[j - 1];
+            const size_t a = gs[j - 1], b = gs[j];
+            for (size_t i = a; i < b; ++i) {
+                Acc& x = per[ds[i].p ? ds[i].p->name : std::string("?")];
+                x.ms += dt / (double)(b - a);
+                x.count += 1;
+            }
+        }
+        std::vector<std::pair<std::string, Acc>> rows(per.begin(), per.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& x, const auto& y) { return x.second.ms > y.second.ms; });
+        std::fprintf(stderr, "[stepprof] M=%d: %zu dispatches, %zu barrier groups, whole step %.3f ms, empty %.3f ms, "
+                     "sum of prefixes %.3f ms\n", M, n, m, full, t[0], t[m]);
+        for (const auto& [name, x] : rows)
+            std::fprintf(stderr, "[stepprof] %8.3f ms %5.1f%% %5d x  %s\n", x.ms, 100.0 * x.ms / std::max(1e-9, t[m]),
+                         x.count, name.c_str());
+        // INK_METAL_STEPPROF_GROUPS=a,b: the barrier groups a..b one per line (time, then their dispatches)
+        if (const char* eg = std::getenv("INK_METAL_STEPPROF_GROUPS")) {
+            int ga = 0, gb = -1;
+            std::sscanf(eg, "%d,%d", &ga, &gb);
+            for (int j = std::max(1, ga + 1); j <= std::min((int)m, gb + 1); ++j) {
+                std::string names;
+                for (size_t i = gs[j - 1]; i < gs[j]; ++i) {
+                    names += (i > gs[j - 1] ? " " : "");
+                    names += ds[i].p ? ds[i].p->name : std::string("?");
+                    names += "[" + std::to_string(ds[i].grid[0]) + "x" + std::to_string(ds[i].grid[1]) + "]";
+                }
+                std::fprintf(stderr, "[stepprof] group %4d %7.2f us  %s\n", j - 1, 1000.0 * (t[j] - t[j - 1]), names.c_str());
+            }
+        }
+        kernel_bench(ds);
+    }
+
+    void kernel_bench(const std::vector<mtl::Dispatch>& ds) {
+        const size_t n = ds.size();
+        // the fixed cost of a barrier: one dispatch of the step (the first rms norm, or INK_METAL_STEPPROF_KERNEL=name)
+        // 400 times, with and without barriers
+        const char* ek = std::getenv("INK_METAL_STEPPROF_KERNEL");
+        const std::string kname = ek ? ek : "ink_rms_norm";
+        const int kreps = ek ? 40 : 400;
+        for (size_t i = 0; i < n; ++i) {
+            if (!ds[i].p || ds[i].p->name.rfind(kname, 0) != 0) continue;
+            std::vector<mtl::Dispatch> rep(kreps, ds[i]);
+            for (auto& d : rep) d.barrier = true;
+            const double tb = [&] { std::vector<double> v; for (int k = 0; k < 7; ++k) v.push_back(1000.0 * cx->run_graph(rep)); std::sort(v.begin(), v.end()); return v[3]; }();
+            for (auto& d : rep) d.barrier = false;
+            const double tn = [&] { std::vector<double> v; for (int k = 0; k < 7; ++k) v.push_back(1000.0 * cx->run_graph(rep)); std::sort(v.begin(), v.end()); return v[3]; }();
+            const double ts = [&] { std::vector<double> v; for (int k = 0; k < 7; ++k) v.push_back(1000.0 * cx->run(rep, 1, false, false)); std::sort(v.begin(), v.end()); return v[3]; }();
+            std::fprintf(stderr, "[stepprof] %d x %s (grid %u): with barriers %.3f ms (%.2f us each), without %.3f ms, "
+                         "serial encoder %.3f ms\n", kreps, ds[i].p->name.c_str(), ds[i].grid[0], tb, 1000.0 * tb / kreps, tn, ts);
+            break;
+        }
+    }
 
     bool init(mtl::Context& ctx, InkMetalModel& m, int slots, int ctx_len, int batch_cap,
               bool enable_dspark, const std::string& vision_path,
@@ -291,6 +381,7 @@ struct InkMetalRunner {
         p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
+        p_lin_bf16_mv4m = cx->pipeline(lib_codecs, "ink_linear_bf16_mv4m");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
         p_lin_q8_mv    = cx->pipeline(lib_codecs, "ink_linear_q8row_mv");
         p_lin_q8_mm8   = cx->pipeline(lib_codecs, "ink_linear_q8row_mm8");
@@ -298,6 +389,7 @@ struct InkMetalRunner {
         p_lin_f32      = cx->pipeline(lib_codecs, "ink_linear_f32");
         p_lin_f32_mm   = cx->pipeline(lib_codecs, "ink_linear_f32_mm");
         p_lin_f32_exact_mm = cx->pipeline(lib_codecs, "ink_linear_f32_exact_mm");
+        p_lin_f32_rowtg = cx->pipeline(lib_codecs, "ink_linear_f32_rowtg");
         p_unemb_argmax_q8   = cx->pipeline(lib_codecs, "ink_unembed_argmax_q8row");
         p_unemb_argmax_bf16 = cx->pipeline(lib_codecs, "ink_unembed_argmax_bf16");
         p_unemb_argmax_sk6  = cx->pipeline(lib_codecs, "ink_unembed_argmax_sk6");
@@ -358,8 +450,13 @@ struct InkMetalRunner {
 
         p_emb_bf16     = cx->pipeline(lib_ops, "ink_embed_bf16");
         p_emb_q8       = cx->pipeline(lib_ops, "ink_embed_q8row");
-        p_attn_res_mix        = cx->pipeline(lib_ops, "ink_attn_res_mix");
-        p_attn_res_mix_norm   = cx->pipeline(lib_ops, "ink_attn_res_mix_norm");
+        {
+            const char* et = std::getenv("INK_METAL_TUNED");
+            tuned = et && et[0] == '1';
+            if (tuned) std::fprintf(stderr, "[ink_metal] tuned kernels on (INK_METAL_TUNED=1)\n");
+        }
+        p_attn_res_mix        = cx->pipeline(lib_ops, tuned ? "ink_attn_res_mix2" : "ink_attn_res_mix");
+        p_attn_res_mix_norm   = cx->pipeline(lib_ops, tuned ? "ink_attn_res_mix_norm2" : "ink_attn_res_mix_norm");
         p_ctrl_cat            = cx->pipeline(lib_ops, "ink_ctrl_cat_rms");
         p_ctrl_apply          = cx->pipeline(lib_ops, "ink_ctrl_apply_norm");
         p_ctrl_gf_64          = cx->pipeline(lib_ops, "ink_ctrl_gf_64");
@@ -386,8 +483,16 @@ struct InkMetalRunner {
         p_relpos_tree_gqa_splitk = cx->pipeline(lib_ops, "ink_relpos_tree_gqa_splitk");
         p_kv_block_bounds     = cx->pipeline(lib_ops, "ink_kv_block_bounds");
         p_sparse_select       = cx->pipeline(lib_ops, "ink_sparse_select");
+        p_kv_block_bounds8    = cx->pipeline(lib_ops, "ink_kv_block_bounds8");
+        p_sparse_select8      = cx->pipeline(lib_ops, "ink_sparse_select8");
+        p_sparse_select_r     = cx->pipeline(lib_ops, "ink_sparse_select_r");
+        p_sparse_select8_r    = cx->pipeline(lib_ops, "ink_sparse_select8_r");
+        p_sparse_raw          = cx->pipeline(lib_ops, "ink_sparse_raw");
+        p_sparse_raw8         = cx->pipeline(lib_ops, "ink_sparse_raw8");
+        p_sparse_select_s     = cx->pipeline(lib_ops, "ink_sparse_select_s");
         p_router_topk8        = cx->pipeline(lib_ops, "ink_router_topk8");
         p_router_topk8_plan_m1 = cx->pipeline(lib_ops, "ink_router_topk8_plan_m1");
+        p_router_topk8_plan_m8 = cx->pipeline(lib_ops, "ink_router_topk8_plan_m8");
         p_softcap             = cx->pipeline(lib_ops, "ink_softcap_f32");
         p_argmax_rows         = cx->pipeline(lib_ops, "ink_argmax_rows");
 
@@ -510,19 +615,30 @@ struct InkMetalRunner {
         bnd_upto.assign(max_slots, 0);
         bnd_c.resize(c.n_visits);
         bnd_r.resize(c.n_visits);
+        bnd_s.resize(c.n_visits);
+        {
+            const char* eq = std::getenv("INK_METAL_SPARSE_Q8");
+            sparse_q8 = eq && eq[0] == '1';
+        }
         size_t bnd_bytes_tot = 0;
         if (sparse_keys) {
             for (int v = 0; v < c.n_visits; ++v) {
                 if (c.is_swa[c.phys_for_visit(v)]) continue;
-                const size_t bb = (size_t)max_slots * nblk_stride * c.n_kv * c.head_dim * sizeof(uint16_t);
+                const size_t bb = (size_t)max_slots * nblk_stride * c.n_kv * c.head_dim * (sparse_q8 ? 1 : sizeof(uint16_t));
                 bnd_c[v] = cx->alloc(bb);
                 bnd_r[v] = cx->alloc(bb);
                 bnd_bytes_tot += 2 * bb;
+                if (sparse_q8) {
+                    const size_t sb = (size_t)max_slots * nblk_stride * c.n_kv * 2 * sizeof(float);
+                    bnd_s[v] = cx->alloc(sb);
+                    bnd_bytes_tot += sb;
+                }
             }
             b_sp_raw  = cx->alloc(32ul * c.n_kv * 3ul * (size_t)nblk_stride * 4);
+            b_sp_mx   = cx->alloc(32ul * c.n_kv * 3ul * 4);
             b_sp_vote = cx->alloc(32ul * c.n_kv * (size_t)nblk_stride * 4);
-            fprintf(stderr, "[ink_metal] sparse globals: %d keys (%d blocks of 16 + %d tail), bounds %.2f GiB\n",
-                    sparse_keys, sparse_blocks, kSparseTail, bnd_bytes_tot / 1073741824.0);
+            fprintf(stderr, "[ink_metal] sparse globals: %d keys (%d blocks of 16 + %d tail), bounds %s %.2f GiB\n",
+                    sparse_keys, sparse_blocks, kSparseTail, sparse_q8 ? "8-bit" : "f16", bnd_bytes_tot / 1073741824.0);
         }
         b_sp_sel = cx->alloc(32ul * c.n_kv * (size_t)std::max(1, sparse_blocks) * 4);
 
@@ -920,8 +1036,14 @@ struct InkMetalRunner {
         mtl::Dispatch d;
         d.barrier = barrier;
         if (ti.fmt == FMT_BF16) {
-            if (M == 1) {
+            // tuned: M = 1 too (X in threadgroup memory: 67.2 -> 67.8 t/s at 4k); INK_METAL_MV4M_M1=0 keeps mv1
+            static const bool mv4m_m1 = [] { const char* e = std::getenv("INK_METAL_MV4M_M1"); return !(e && e[0] == '0'); }();
+            if (M == 1 && !(tuned && mv4m_m1 && N < 32768 && (K & 7) == 0)) {
                 d.p = &p_lin_bf16_mv1;
+                d.grid[0] = (uint32_t)((N + 31) / 32);
+                d.tg[0] = 256;
+            } else if (tuned && M >= 1 && M <= 8 && N < 32768 && (K & 7) == 0) {
+                d.p = &p_lin_bf16_mv4m;
                 d.grid[0] = (uint32_t)((N + 31) / 32);
                 d.tg[0] = 256;
             } else if (M >= 2 && M <= 8 && N >= 32768) {
@@ -971,6 +1093,10 @@ struct InkMetalRunner {
                 d.grid[0] = (uint32_t)((N + 31) / 32);
                 d.grid[1] = (uint32_t)((M + 31) / 32);
                 d.tg[0] = 128;
+            } else if (tuned && M <= 8 && N <= 512 && K >= 1024 && (K & 3) == 0) {
+                d.p = &p_lin_f32_rowtg;
+                d.grid[0] = (uint32_t)N;
+                d.tg[0] = 256;
             } else {
                 d.p = &p_lin_f32;
                 d.grid[0] = (uint32_t)((N + 3) / 4);
@@ -1067,7 +1193,10 @@ struct InkMetalRunner {
     }
 
     // Execute ONE complete 48-visit Inkling-2-Mini forward pass for batch `step` in a SINGLE Metal command buffer!
+    // 0ics INK_METAL_HOSTPROF=1: host time a step (building the dispatches, run_graph's wall time against the GPU's, after)
+    struct HostProf { double build = 0, run = 0, gpu = 0, post = 0; int n = 0; } hostprof;
     bool forward_batch(const InkBatchStep& step, float* logits_out, int32_t* argmax_out, std::string& err) {
+        const auto hp_t0 = std::chrono::steady_clock::now();
         const int M = step.M;
         if (M <= 0 || M > max_batch) { err = "invalid batch M=" + std::to_string(M); return false; }
         const bool is_tree = step.is_tree;
@@ -1351,7 +1480,10 @@ struct InkMetalRunner {
             // Measured exact Apple10 crossover: BF16 mv beats MPP at M<=3, MPP wins at M>=4 (-6.7 ms at M=8!);
             // Q8_ROW 1B mv beats MPP at M<=4 (-4.4 ms at M=1!), MPP wins at M>=5 (-5.8 ms at M=8!).
             const bool trunk_is_q8 = (mod->man.get(p + ".attn.wq_du.weight").fmt == FMT_Q8ROW);
-            const int mpp_trunk_min_m = is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16;
+            // 0ics: INK_METAL_TUNED=1 keeps M <= 8 on the BF16 weights (ink_linear_bf16_mv4m: the weights read once for
+            // all the rows, 1x the bytes of the f16 MPP copies); INK_METAL_MPP_TRUNK_MIN_M=N moves the crossover
+            static const int mpp_min_env = [] { const char* e = std::getenv("INK_METAL_MPP_TRUNK_MIN_M"); return e ? std::atoi(e) : 0; }();
+            const int mpp_trunk_min_m = mpp_min_env > 0 ? mpp_min_env : (tuned ? 9 : (is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16));
             if (use_mpp && use_mpp_trunk_f16 && M >= mpp_trunk_min_m) {
                 const bool shared_qkv = (is_swa && !has_msgs);
                 const int n_in_floats = (shared_qkv ? 1 : 3) * M_stride;
@@ -1494,10 +1626,11 @@ struct InkMetalRunner {
                         InkBoundsArgs ba{j.slot, j.from, visit_kv_stride[visit], nblk_stride};
                         mtl::Dispatch db;
                         db.barrier = true;
-                        db.p = &p_kv_block_bounds;
+                        db.p = sparse_q8 ? &p_kv_block_bounds8 : &p_kv_block_bounds;
                         db.grid[0] = (uint32_t)(j.to - j.from); db.grid[1] = (uint32_t)c.n_kv; db.tg[0] = 128;
                         db.args = {mtl::Arg::B(kv_k[visit]), mtl::Arg::B(bnd_c[visit]), mtl::Arg::B(bnd_r[visit]),
                                    mtl::Arg::V(ba)};
+                        if (sparse_q8) db.args.push_back(mtl::Arg::B(bnd_s[visit]));
                         ds.push_back(std::move(db));
                     }
                 }
@@ -1586,14 +1719,40 @@ struct InkMetalRunner {
                             // the selected ones (ink_sparse_select skips the others; the split kernel checks the same)
                             const bool sparse_here = !is_swa && sparse_keys && !sparse_off &&
                                                      (max_p + 1 - kSparseTail) / 16 > sparse_blocks;
-                            if (sparse_here) {
+                            static const bool sparse_split = [] { const char* e = std::getenv("INK_METAL_SPARSE_SPLIT"); return !(e && e[0] == '0'); }();
+                            if (sparse_here && tuned && sparse_split) {
+                                // 0ics tuned: step 1 over the whole GPU (a threadgroup per 256 blocks), then steps 2-4
+                                InkSparseArgs sa{sparse_blocks, kSparseTail, nblk_stride, nblk_stride};
+                                const int nbf_max = (max_p + 1 - kSparseTail) / 16;
+                                mtl::Dispatch dr;
+                                dr.p = sparse_q8 ? &p_sparse_raw8 : &p_sparse_raw;
+                                dr.grid[0] = (uint32_t)((nbf_max + 255) / 256); dr.grid[1] = (uint32_t)c.n_kv; dr.grid[2] = (uint32_t)M;
+                                dr.tg[0] = 256;
+                                dr.args = {mtl::Arg::B(b_q), mtl::Arg::B(bnd_c[visit]), mtl::Arg::B(bnd_r[visit]),
+                                           mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos), mtl::Arg::B(b_sp_raw),
+                                           mtl::Arg::B(b_sp_mx), mtl::Arg::V(sa)};
+                                if (sparse_q8) dr.args.push_back(mtl::Arg::B(bnd_s[visit]));
+                                ds.push_back(std::move(dr));
+                                mtl::Dispatch dsel;
+                                dsel.p = &p_sparse_select_s;
+                                dsel.grid[0] = (uint32_t)M; dsel.grid[1] = (uint32_t)c.n_kv; dsel.tg[0] = 1024;
+                                dsel.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_q), mtl::Arg::B(b_q),
+                                             mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos), mtl::Arg::B(b_sp_raw),
+                                             mtl::Arg::B(b_sp_vote), mtl::Arg::B(b_sp_sel), mtl::Arg::V(sa),
+                                             mtl::Arg::B(b_sp_mx), mtl::Arg::B(b_sp_mx)};
+                                ds.push_back(std::move(dsel));
+                                aa.sel_k = sparse_blocks;
+                                aa.tail = kSparseTail;
+                            } else if (sparse_here) {
                                 InkSparseArgs sa{sparse_blocks, kSparseTail, nblk_stride, nblk_stride};
                                 mtl::Dispatch dsel;
-                                dsel.p = &p_sparse_select;
+                                dsel.p = sparse_q8 ? (tuned ? &p_sparse_select8_r : &p_sparse_select8)
+                                                   : (tuned ? &p_sparse_select_r : &p_sparse_select);
                                 dsel.grid[0] = (uint32_t)M; dsel.grid[1] = (uint32_t)c.n_kv; dsel.tg[0] = 1024;
                                 dsel.args = {mtl::Arg::B(b_q), mtl::Arg::B(bnd_c[visit]), mtl::Arg::B(bnd_r[visit]),
                                              mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos), mtl::Arg::B(b_sp_raw),
                                              mtl::Arg::B(b_sp_vote), mtl::Arg::B(b_sp_sel), mtl::Arg::V(sa)};
+                                if (sparse_q8) dsel.args.push_back(mtl::Arg::B(bnd_s[visit]));
                                 ds.push_back(std::move(dsel));
                                 aa.sel_k = sparse_blocks;
                                 aa.tail = kSparseTail;
@@ -1892,6 +2051,15 @@ struct InkMetalRunner {
                               mtl::Arg::B(b_topk_idx), mtl::Arg::B(b_topk_w),
                               mtl::Arg::B(b_moe_uexp), mtl::Arg::B(b_moe_uoff), mtl::Arg::B(b_moe_ucnt),
                               mtl::Arg::B(b_moe_pairs), mtl::Arg::B(b_moe_meta), mtl::Arg::V(c.route_scale)};
+                    ds.push_back(std::move(d));
+                } else if (tuned && M <= 8) {
+                    mtl::Dispatch d;
+                    d.p = &p_router_topk8_plan_m8; d.grid[0] = 1; d.tg[0] = 128;
+                    d.args = {mtl::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
+                              mtl::Arg::B(b_topk_idx), mtl::Arg::B(b_topk_w),
+                              mtl::Arg::B(b_moe_uexp), mtl::Arg::B(b_moe_uoff), mtl::Arg::B(b_moe_ucnt),
+                              mtl::Arg::B(b_moe_pairs), mtl::Arg::B(b_moe_meta), mtl::Arg::V(c.route_scale),
+                              mtl::Arg::B(b_moe_tiles), mtl::Arg::V(M)};
                     ds.push_back(std::move(d));
                 } else {
                     {
@@ -2261,7 +2429,29 @@ struct InkMetalRunner {
         }
 
         // Execute ALL 48 visits in ONE Metal command buffer!
-        last_gpu_ms = cx->run_graph(ds) * 1e3;
+        const auto hp_t1 = std::chrono::steady_clock::now();
+        // 0ics INK_METAL_CB_PIECES=N: the step in N command buffers committed as they are encoded (the first ones small: the
+        // GPU starts after ~1/2^(N-1) of the dispatches instead of after all of them); cuts only before a barrier
+        // (tuned: 4, the logits identical bit for bit; 68.4 -> 70.9 t/s at one slot)
+        static const int cb_pieces_env = [] { const char* e = std::getenv("INK_METAL_CB_PIECES"); return e ? std::max(1, std::atoi(e)) : 0; }();
+        const int cb_pieces = cb_pieces_env > 0 ? cb_pieces_env : (tuned ? 4 : 1);
+        if (cb_pieces > 1 && ds.size() > 64) {
+            std::vector<size_t> cuts;
+            for (int k = cb_pieces - 1; k >= 1; --k) {
+                size_t at = ds.size() >> k;
+                while (at < ds.size() && !ds[at].barrier) ++at;
+                if (at < ds.size() && (cuts.empty() || at > cuts.back())) cuts.push_back(at);
+            }
+            last_gpu_ms = cx->run_graph_pieces(ds, cuts) * 1e3;
+        } else {
+            last_gpu_ms = cx->run_graph(ds) * 1e3;
+        }
+        const auto hp_t2 = std::chrono::steady_clock::now();
+        if (const char* sp = std::getenv("INK_METAL_STEPPROF")) {
+            if (++stepprof_calls == std::atoi(sp)) {
+                if (std::getenv("INK_METAL_STEPPROF_KERNEL")) kernel_bench(ds); else stepprof(ds, M);
+            }
+        }
         if (dump_visits && dump_visits[0]) {
             if (FILE* df = std::fopen(dump_visits, "wb")) {
                 std::fwrite(b_dump.as<float>(), sizeof(float), (size_t)(c.n_visits + 1) * D, df);
@@ -2284,6 +2474,18 @@ struct InkMetalRunner {
             }
             if (argmax_out) {
                 std::memcpy(argmax_out, b_argmax.ptr, (size_t)n_lg * sizeof(int32_t));
+            }
+        }
+        static const bool hp_on = [] { const char* e = std::getenv("INK_METAL_HOSTPROF"); return e && e[0] == '1'; }();
+        if (hp_on) {
+            const auto hp_t3 = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            hostprof.build += ms(hp_t0, hp_t1); hostprof.run += ms(hp_t1, hp_t2); hostprof.post += ms(hp_t2, hp_t3);
+            hostprof.gpu += last_gpu_ms;
+            if (++hostprof.n == 200) {
+                std::fprintf(stderr, "[hostprof] M=%d, 200 steps: build %.3f ms, run_graph wall %.3f ms (GPU %.3f), after %.3f ms, %zu dispatches\n",
+                             M, hostprof.build / 200, hostprof.run / 200, hostprof.gpu / 200, hostprof.post / 200, ds.size());
+                hostprof = HostProf{};
             }
         }
         return true;

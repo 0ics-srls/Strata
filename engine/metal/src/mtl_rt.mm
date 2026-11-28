@@ -211,11 +211,8 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     // (the kernels write their contractions as explicit fma).  Measured free on the M5 Max.
     fast_math = false;
     if (const char* m = std::getenv("STRATA_METAL_MATH")) fast_math = std::string(m) == "fast";
-    if (@available(macOS 15.0, *)) {
-        o.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
-    } else {
-        o.fastMathEnabled = fast_math;
-    }
+    // macOS 15.0 is the deployment target (CMAKE_OSX_DEPLOYMENT_TARGET): mathMode always exists, fastMathEnabled is deprecated
+    o.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
     NSError* err = nil;
     id<MTLLibrary> lib = [impl_->dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:o error:&err];
     if (!lib) {
@@ -482,6 +479,45 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             std::exit(5);
         }
         return cb.GPUEndTime - cb.GPUStartTime;
+    }
+}
+
+double Context::run_graph_pieces(const std::vector<Dispatch>& ds, const std::vector<size_t>& cuts) {
+    // 0ics: run_graph in several command buffers on the main queue, each committed as soon as it is encoded: the GPU
+    // starts on the first piece while the CPU encodes the rest (encoding 1,443 dispatches is ~1.3 ms). The buffers are
+    // tracked (shared storage, the default hazard mode), so Metal orders the pieces' reads after the earlier writes.
+    static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
+    @autoreleasepool {
+        id<MTLCommandBuffer> first = nil, last = nil;
+        size_t i = 0;
+        for (size_t c = 0; c <= cuts.size(); ++c) {
+            const size_t end = c < cuts.size() ? std::min(cuts[c], ds.size()) : ds.size();
+            if (end <= i) continue;
+            id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            for (size_t j = i; j < end; ++j) {
+                if (j > i && ds[j].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                encode(enc, ds[j]);
+            }
+            [enc endEncoding];
+            [cb commit];
+            if (first == nil) first = cb;
+            last = cb;
+            i = end;
+        }
+        if (last == nil) return 0.0;
+        impl_->touch();
+        if (spin) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (last.status < MTLCommandBufferStatusCompleted &&
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
+        }
+        if (last.status < MTLCommandBufferStatusCompleted) [last waitUntilCompleted];
+        if (last.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[last.error localizedDescription] UTF8String]);
+            std::exit(5);
+        }
+        return last.GPUEndTime - first.GPUStartTime;
     }
 }
 

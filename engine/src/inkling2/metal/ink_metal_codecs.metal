@@ -261,6 +261,63 @@ kernel void ink_linear_bf16_mv1(
     if (h3) { const float v3 = simd_sum(a3); if (lane == 0) Y[row0 + 3] = v3; }
 }
 
+// 0ics (INK_METAL_TUNED=1): mv1's layout (4 rows a simdgroup, 32 a threadgroup, 8 weights a lane a step) for M = 2..8:
+// each weight is read once and used for all the rows of X (K a multiple of 8).
+kernel void ink_linear_bf16_mv4m(
+    device const ushort* W [[buffer(0)]],
+    device const float* X  [[buffer(1)]],
+    device float* Y        [[buffer(2)]],
+    constant int& N        [[buffer(3)]],
+    constant int& K        [[buffer(4)]],
+    constant int& M        [[buffer(5)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    // X goes through threadgroup memory in slices of 768 floats a row (24 KiB for 8 rows): the M rows of X cost more
+    // loads than the weights (M x 32 B against 64 B a lane a step), and from L2 every threadgroup read them again.
+    threadgroup float4 xs[8 * 192];
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int row0 = int(tg) * 32 + int(sg) * 4;
+    const bool active = row0 < N;   // no early return: every simdgroup takes part in the barriers
+    const int nr = active ? min(4, N - row0) : 1;
+    const int K4 = K >> 2;
+    device const ushort4* wp[4];
+    for (int r = 0; r < 4; ++r) wp[r] = (device const ushort4*)(W + (size_t)((active ? row0 : 0) + min(r, nr - 1)) * K);
+    device const float4* xp = (device const float4*)X;
+    float acc[4][8];
+    for (int r = 0; r < 4; ++r)
+        for (int i = 0; i < 8; ++i) acc[r][i] = 0.0f;
+    for (int k0 = 0; k0 < K4; k0 += 192) {
+        const int cw4 = min(192, K4 - k0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int t = int(tid); t < M * cw4; t += 256) {
+            const int i = t / cw4, j = t - i * cw4;
+            xs[i * 192 + j] = xp[(size_t)i * K4 + k0 + j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active) continue;
+        for (int k = int(lane); 2 * k < cw4; k += 32) {
+            const int kg = k0 + 2 * k;
+            float4 wa[4], wb[4];
+            for (int r = 0; r < 4; ++r) { wa[r] = bf16x4_to_f32(wp[r][kg]); wb[r] = bf16x4_to_f32(wp[r][kg + 1]); }
+            for (int i = 0; i < 8; ++i) {
+                if (i < M) {
+                    const float4 x0 = xs[i * 192 + 2 * k], x1 = xs[i * 192 + 2 * k + 1];
+                    for (int r = 0; r < 4; ++r) acc[r][i] += dot(wa[r], x0) + dot(wb[r], x1);
+                }
+            }
+        }
+    }
+    if (!active) return;
+    for (int i = 0; i < 8; ++i) {
+        if (i < M) {
+            for (int r = 0; r < 4; ++r) {
+                const float v = simd_sum(acc[r][i]);
+                if (lane == 0 && r < nr) Y[(size_t)i * N + row0 + r] = v;
+            }
+        }
+    }
+}
+
 // --- BF16 simdgroup_matrix 8x64 GEMM for M=2..8 (ZERO M-waste for DSpark M=8 verify & draft!)
 kernel void ink_linear_bf16_mm8(
     device const ushort* W [[buffer(0)]],
@@ -1202,6 +1259,42 @@ kernel void ink_linear_f32(
     for (int i = 0; i < mm; ++i) {
         const float v = simd_sum(a[i]);
         if (lane == 0) Y[(size_t)(m0 + i) * N + row] = v;
+    }
+}
+
+// 0ics (INK_METAL_TUNED=1): a few long F32 rows (the loop controllers' down projections, N=64, K=4608) for M <= 8.
+// One threadgroup of 256 threads per output row splits K, reads the row once for all M rows of X, and adds the 8
+// simdgroups' sums in threadgroup memory. ink_linear_f32 gives a row to one simdgroup: 16 threadgroups at N=64.
+kernel void ink_linear_f32_rowtg(
+    device const float* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y       [[buffer(2)]],
+    constant int& N       [[buffer(3)]],
+    constant int& K       [[buffer(4)]],
+    constant int& M       [[buffer(5)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    threadgroup float red[64];
+    const uint sg = tid >> 5, lane = tid & 31u;
+    const int K4 = K >> 2;
+    device const float4* w4 = (device const float4*)(W + (size_t)row * K);
+    float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k = int(tid); k < K4; k += 256) {
+        const float4 wv = w4[k];
+        for (int i = 0; i < 8; ++i)
+            if (i < M) a[i] += dot(wv, ((device const float4*)(X + (size_t)i * K))[k]);
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (i < M) {
+            const float v = simd_sum(a[i]);
+            if (lane == 0) red[i * 8 + sg] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < M) {
+        float s = 0.0f;
+        for (int g = 0; g < 8; ++g) s += red[tid * 8 + g];
+        Y[(size_t)tid * N + row] = s;
     }
 }
 

@@ -252,6 +252,138 @@ kernel void ink_attn_res_mix_norm(
     }
 }
 
+// 0ics (INK_METAL_TUNED=1): the same two mixes with one simdgroup per state. Each simdgroup reads its state once and
+// takes its sum of squares and its dots with all the queries together (no threadgroup barrier); one barrier, the
+// softmax of each query by one thread, one barrier, then the weighted sum in float4 (and the RMSNorm of each output).
+// The originals chain (S + n_queries * S) threadgroup reductions, two barriers each: ~20 us a dispatch at M=1.
+template <bool NORM>
+static inline void attn_res_mix_sg(
+    device const float* blocks_buf, device const float* cur_buf, device const float* queries,
+    device const float* nw0, device const float* nw1, device const float* nw2, device float* out_buf,
+    int n_blocks, int block_stride, int M_stride, int n_queries, int block_offset, uint m, uint tid,
+    threadgroup float* st_ss, threadgroup float* st_dt, threadgroup float* probs, threadgroup float* red) {
+    const uint sg = tid >> 5, lane = tid & 31u;
+    const int S = n_blocks + 1;
+    constexpr int D4 = INK_D / 4;
+    if (int(sg) < S) {
+        const int s = int(sg);
+        device const float4* sp4 = (device const float4*)((s < n_blocks)
+            ? (blocks_buf + (size_t)(block_offset + s) * block_stride + (size_t)m * INK_D)
+            : (cur_buf + (size_t)m * INK_D));
+        device const float4* q4 = (device const float4*)queries;
+        float ss = 0.0f, d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        // D4 / 32 = 18 loads a lane, unrolled: all of them in flight at once (one threadgroup: latency, not bandwidth)
+        float4 vv[D4 / 32];
+#pragma unroll
+        for (int j = 0; j < D4 / 32; ++j) vv[j] = sp4[int(lane) + 32 * j];
+#pragma unroll
+        for (int j = 0; j < D4 / 32; ++j) {
+            const int i = int(lane) + 32 * j;
+            const float4 v = vv[j];
+            ss += dot(v, v);
+            d0 += dot(v, q4[i]);
+            if (n_queries > 1) d1 += dot(v, q4[D4 + i]);
+            if (n_queries > 2) d2 += dot(v, q4[2 * D4 + i]);
+            if (n_queries > 3) d3 += dot(v, q4[3 * D4 + i]);
+        }
+        ss = simd_sum(ss); d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
+        if (lane == 0) { st_ss[s] = ss; st_dt[(0) * 8 + s] = d0; st_dt[(1) * 8 + s] = d1; st_dt[(2) * 8 + s] = d2; st_dt[(3) * 8 + s] = d3; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < n_queries) {
+        const int q = int(tid);
+        float sc[8], inv[8];
+        float mx = -1e30f;
+        for (int s = 0; s < 8; ++s) {
+            if (s < S) {
+                inv[s] = rsqrt(st_ss[s] / float(INK_D) + INK_RMS_EPS);
+                sc[s] = st_dt[(q) * 8 + s] * inv[s] * (1.0f / 48.0f);
+                mx = max(mx, sc[s]);
+            }
+        }
+        float sum = 0.0f;
+        for (int s = 0; s < 8; ++s) if (s < S) { sc[s] = exp(sc[s] - mx); sum += sc[s]; }
+        const float isum = 1.0f / sum;
+        for (int s = 0; s < 8; ++s) if (s < S) probs[(q) * 8 + s] = sc[s] * isum * inv[s];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ssq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = int(tid); i < D4; i += 256) {
+        float4 v[8];
+        for (int s = 0; s < 8; ++s) {
+            if (s < S) {
+                v[s] = ((device const float4*)((s < n_blocks)
+                    ? (blocks_buf + (size_t)(block_offset + s) * block_stride + (size_t)m * INK_D)
+                    : (cur_buf + (size_t)m * INK_D)))[i];
+            }
+        }
+        for (int q = 0; q < 4; ++q) {
+            if (q < n_queries) {
+                float4 acc = float4(0.0f);
+                for (int s = 0; s < 8; ++s) if (s < S) acc = fma(float4(probs[(q) * 8 + s]), v[s], acc);
+                ((device float4*)(out_buf + (size_t)q * M_stride + (size_t)m * INK_D))[i] = acc;
+                if (NORM) ssq[q] += dot(acc, acc);
+            }
+        }
+    }
+    if (!NORM) return;
+    for (int q = 0; q < 4; ++q) {
+        const float r = simd_sum(ssq[q]);
+        if (lane == 0) red[(q) * 8 + sg] = r;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int q = 0; q < n_queries; ++q) {
+        float tot = 0.0f;
+        for (int g = 0; g < 8; ++g) tot += red[(q) * 8 + g];
+        const float invn = rsqrt(tot / float(INK_D) + INK_RMS_EPS);
+        device const float4* nw4 = (device const float4*)((q == 0) ? nw0 : ((q == 1) ? nw1 : nw2));
+        device float4* dst4 = (device float4*)(out_buf + (size_t)q * M_stride + (size_t)m * INK_D);
+        for (int i = int(tid); i < D4; i += 256) dst4[i] = dst4[i] * invn * nw4[i];
+    }
+}
+
+kernel void ink_attn_res_mix2(
+    device const float* blocks_buf [[buffer(0)]],
+    device const float* cur_buf    [[buffer(1)]],
+    device const float* queries    [[buffer(2)]],
+    device float* out_buf          [[buffer(3)]],
+    constant int& n_blocks         [[buffer(4)]],
+    constant int& block_stride     [[buffer(5)]],
+    constant int& M_stride         [[buffer(6)]],
+    constant int& n_queries        [[buffer(7)]],
+    constant int& block_offset     [[buffer(8)]],
+    uint m   [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float st_ss[8];
+    threadgroup float st_dt[32];
+    threadgroup float probs[32];
+    threadgroup float red[32];
+    attn_res_mix_sg<false>(blocks_buf, cur_buf, queries, queries, queries, queries, out_buf, n_blocks, block_stride,
+                           M_stride, n_queries, block_offset, m, tid, st_ss, st_dt, probs, red);
+}
+
+kernel void ink_attn_res_mix_norm2(
+    device const float* blocks_buf [[buffer(0)]],
+    device const float* cur_buf    [[buffer(1)]],
+    device const float* queries    [[buffer(2)]],
+    device const float* norm_w0    [[buffer(3)]],
+    device const float* norm_w1    [[buffer(4)]],
+    device const float* norm_w2    [[buffer(5)]],
+    device float* out_buf          [[buffer(6)]],
+    constant int& n_blocks         [[buffer(7)]],
+    constant int& block_stride     [[buffer(8)]],
+    constant int& M_stride         [[buffer(9)]],
+    constant int& n_queries        [[buffer(10)]],
+    uint m   [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float st_ss[8];
+    threadgroup float st_dt[32];
+    threadgroup float probs[32];
+    threadgroup float red[32];
+    attn_res_mix_sg<true>(blocks_buf, cur_buf, queries, norm_w0, norm_w1, norm_w2, out_buf, n_blocks, block_stride,
+                          M_stride, n_queries, 0, m, tid, st_ss, st_dt, probs, red);
+}
+
 // ============================================================================
 // 3. Fused Rank-64 tanh Loop Controller + Optional RMSNorm
 //    Step A (ink_ctrl_cat_rms): build cat [M, 4608] = [rms(cur); rms(msg)]
@@ -1042,6 +1174,48 @@ kernel void ink_kv_block_bounds(
     bnd_r[o] = half((hi - lo) * 0.5f);
 }
 
+// 0ics INK_METAL_SPARSE_Q8=1: the same bounds in 8 bits, half the bytes the selection reads. c = round(c / sc) in int8
+// (sc = max|c| / 127 over the head's 128 dims), and r grows by the rounding error of c before it is rounded UP in
+// uint8 (sr = max r / 254 with a margin): [c' - r', c' + r'] holds [c - r, c + r], so the bound stays an upper bound.
+kernel void ink_kv_block_bounds8(
+    device const half* k_cache [[buffer(0)]],  // [max_slots, kv_stride, 8, 128]
+    device char* bnd_c         [[buffer(1)]],  // [max_slots, nblk_stride, 8, 128]
+    device uchar* bnd_r        [[buffer(2)]],
+    constant InkBoundsArgs& A  [[buffer(3)]],
+    device float2* bnd_s       [[buffer(4)]],  // [max_slots, nblk_stride, 8]
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[4];
+    const int b = A.blk0 + int(tgp.x), kh = int(tgp.y);
+    const uint sg = tid / 32, lane = tid % 32;
+    const size_t base = (size_t)A.slot * A.kv_stride + (size_t)b * 16;
+    float lo = INFINITY, hi = -INFINITY;
+    for (int j = 0; j < 16; ++j) {
+        const float v = float(k_cache[((base + j) * INK_NKV + kh) * INK_HD + tid]);
+        lo = min(lo, v);
+        hi = max(hi, v);
+    }
+    const float c = (hi + lo) * 0.5f, r = (hi - lo) * 0.5f;
+    float mc = simd_max(abs(c));
+    if (lane == 0) sh[sg] = mc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mc = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc = max(mc, 1e-20f) / 127.0f;
+    const float cq = clamp(rint(c / sc), -127.0f, 127.0f);
+    const float rr = r + abs(c - cq * sc);
+    float mr = simd_max(rr);
+    if (lane == 0) sh[sg] = mr;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mr = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
+    const float sr = max(mr, 1e-20f) * (1.0f / 254.0f);
+    const float rq = min(255.0f, ceil(rr / sr));
+    const size_t hb = ((size_t)A.slot * A.nblk_stride + b) * INK_NKV + kh;
+    bnd_c[hb * INK_HD + tid] = char(int(cq));
+    bnd_r[hb * INK_HD + tid] = uchar(int(rq));
+    if (tid == 0) bnd_s[hb] = float2(sc, sr);
+}
+
 struct InkSparseArgs {
     int sel_k;
     int tail;
@@ -1053,6 +1227,11 @@ struct InkSparseArgs {
 inline uint ink_ord(float f) {
     const uint u = as_type<uint>(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// the inverse of ink_ord
+inline float ink_unord(uint o) {
+    return as_type<float>((o & 0x80000000u) ? (o & 0x7FFFFFFFu) : ~o);
 }
 
 // exclusive prefix sum over the 1024 threads of a threadgroup; returns the total in *total
@@ -1081,20 +1260,13 @@ inline uint ink_tg_sum_u(uint x, threadgroup uint* sh, uint tid) {
 
 // grid (M, 8 KV heads), 1024 threads. Rows whose cache has no more than sel_k blocks before the tail read densely
 // (ink_relpos_gqa_splitk checks the same condition) and are skipped here.
-kernel void ink_sparse_select(
-    device const float* q_buf   [[buffer(0)]],  // [M, 24, 128]
-    device const half* bnd_c    [[buffer(1)]],
-    device const half* bnd_r    [[buffer(2)]],
-    device const int* slot_ids  [[buffer(3)]],
-    device const int* pos_buf   [[buffer(4)]],
-    device float* raw           [[buffer(5)]],  // [32, 8, 3, raw_stride] the three heads' bounds
-    device float* vote          [[buffer(6)]],  // [32, 8, raw_stride]
-    device int* sel             [[buffer(7)]],  // [32, 8, sel_k]
-    constant InkSparseArgs& A   [[buffer(8)]],
-    uint2 tgp  [[threadgroup_position_in_grid]],
-    uint tid   [[thread_index_in_threadgroup]]) {
-    threadgroup float sh_max[3][32];
-    threadgroup uint sh_u[33];
+// Q8 (0ics INK_METAL_SPARSE_Q8=1, ink_kv_block_bounds8): c in int8 and r in uint8, a float2 of scales per block and head.
+template <bool Q8, bool REG, bool SPLIT = false>
+static inline void sparse_select_body(
+    device const float* q_buf, device const uchar* bnd_c, device const uchar* bnd_r, device const float2* bnd_s,
+    device const int* slot_ids, device const int* pos_buf, device float* raw, device float* vote, device int* sel,
+    constant InkSparseArgs& A, uint2 tgp, uint tid, threadgroup float* sh_max, threadgroup uint* sh_u,
+    device uint* mx = nullptr) {
     const int m = int(tgp.x), kh = int(tgp.y);
     const uint sg = tid / 32, lane = tid % 32;
     const int qpos = pos_buf[m];
@@ -1109,13 +1281,20 @@ kernel void ink_sparse_select(
     device float* raw_row = raw + ((size_t)m * INK_NKV + kh) * 3 * (size_t)A.raw_stride;
     device float* vote_row = vote + ((size_t)m * INK_NKV + kh) * (size_t)A.raw_stride;
 
-    // 1. the three heads' bounds of every block, a simdgroup per block
+    // 1. the three heads' bounds of every block, a simdgroup per block (SPLIT: ink_sparse_raw did it, the maxima in mx)
     float mx0 = -INFINITY, mx1 = -INFINITY, mx2 = -INFINITY;
     const size_t bbase = ((size_t)slot * A.nblk_stride) * INK_NKV + kh;
-    for (int b = int(sg); b < nbf; b += 32) {
-        const size_t o = (bbase + (size_t)b * INK_NKV) * INK_HD;
-        const float4 c4 = float4(((device const half4*)(bnd_c + o))[lane]);
-        const float4 r4 = float4(((device const half4*)(bnd_r + o))[lane]);
+    for (int b = int(sg); !SPLIT && b < nbf; b += 32) {
+        const size_t hb = bbase + (size_t)b * INK_NKV, o = hb * INK_HD;
+        float4 c4, r4;
+        if (Q8) {
+            const float2 sc = bnd_s[hb];
+            c4 = float4(((device const char4*)(bnd_c + o))[lane]) * sc.x;
+            r4 = float4(((device const uchar4*)(bnd_r + o))[lane]) * sc.y;
+        } else {
+            c4 = float4(((device const half4*)(bnd_c + 2 * o))[lane]);
+            r4 = float4(((device const half4*)(bnd_r + 2 * o))[lane]);
+        }
         const float s0 = simd_sum(dot(q0, c4) + dot(a0, r4));
         const float s1 = simd_sum(dot(q1, c4) + dot(a1, r4));
         const float s2 = simd_sum(dot(q2, c4) + dot(a2, r4));
@@ -1126,14 +1305,62 @@ kernel void ink_sparse_select(
         }
         mx0 = max(mx0, s0); mx1 = max(mx1, s1); mx2 = max(mx2, s2);
     }
-    if (lane == 0) { sh_max[0][sg] = mx0; sh_max[1][sg] = mx1; sh_max[2][sg] = mx2; }
+    if (lane == 0) { sh_max[0 * 32 + sg] = mx0; sh_max[1 * 32 + sg] = mx1; sh_max[2 * 32 + sg] = mx2; }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     float M0 = -INFINITY, M1 = -INFINITY, M2 = -INFINITY;
-    for (int i = 0; i < 32; ++i) { M0 = max(M0, sh_max[0][i]); M1 = max(M1, sh_max[1][i]); M2 = max(M2, sh_max[2][i]); }
+    for (int i = 0; i < 32; ++i) { M0 = max(M0, sh_max[0 * 32 + i]); M1 = max(M1, sh_max[1 * 32 + i]); M2 = max(M2, sh_max[2 * 32 + i]); }
+    if (SPLIT) {
+        device uint* mr = mx + ((size_t)m * INK_NKV + kh) * 3;
+        M0 = ink_unord(mr[0]); M1 = ink_unord(mr[1]); M2 = ink_unord(mr[2]);
+        threadgroup_barrier(mem_flags::mem_device);
+        if (tid == 0) { mr[0] = 0u; mr[1] = 0u; mr[2] = 0u; }   // for the next step (0: below every float's order)
+    }
 
     // 2. a block is worth what it is to the head that wants it most; contiguous ranges per thread (order of output)
     const int per = (nbf + 1023) / 1024;
     const int r0 = min(nbf, int(tid) * per), r1 = min(nbf, r0 + per);
+    const uint K = uint(A.sel_k);
+    device int* sel_row = sel + ((size_t)m * INK_NKV + kh) * (size_t)A.sel_k;
+    if (REG && per <= 32) {
+        // 0ics (INK_METAL_TUNED=1): the votes of a thread stay in registers (up to 32: a 512k context) for steps 3 and 4,
+        // the same threshold and the same blocks: 32 rounds of compares in registers instead of 32 reads of the votes
+        uint v[32];
+        for (int j = 0; j < 32; ++j) {
+            const int b = r0 + j;
+            uint u = 0u;   // below the order of every float: never counted, never taken
+            if (b < r1) {
+                const float x = max(max(raw_row[b] - M0, raw_row[A.raw_stride + b] - M1), raw_row[2 * A.raw_stride + b] - M2);
+                u = ink_ord(b == 0 ? 1e30f : x);
+            }
+            v[j] = u;
+        }
+        uint T = 0u;
+        for (int bit = 31; bit >= 0; --bit) {
+            const uint cand = T | (1u << uint(bit));
+            uint cnt = 0u;
+            for (int j = 0; j < 32; ++j) cnt += (v[j] >= cand) ? 1u : 0u;
+            if (ink_tg_sum_u(cnt, sh_u, tid) >= K) T = cand;
+        }
+        uint n_gt = 0u, n_eq = 0u;
+        for (int j = 0; j < 32; ++j) { n_gt += (v[j] > T) ? 1u : 0u; n_eq += (v[j] == T) ? 1u : 0u; }
+        uint gt_tot;
+        (void)ink_tg_scan(n_gt, sh_u, tid, &gt_tot);
+        uint eq_tot;
+        const uint eq_pre = ink_tg_scan(n_eq, sh_u, tid, &eq_tot);
+        const uint need = K - min(K, gt_tot);
+        const uint eq_take = (eq_pre >= need) ? 0u : min(n_eq, need - eq_pre);
+        uint out_tot;
+        uint at = ink_tg_scan(n_gt + eq_take, sh_u, tid, &out_tot);
+        uint eq_seen = 0u;
+        for (int j = 0; j < 32 && at < K; ++j) {
+            const uint u = v[j];
+            if (u > T || (u == T && u != 0u && eq_seen < eq_take)) {
+                if (u == T) ++eq_seen;
+                sel_row[at++] = r0 + j;
+            }
+        }
+        return;
+    }
     for (int b = r0; b < r1; ++b) {
         const float v = max(max(raw_row[b] - M0, raw_row[A.raw_stride + b] - M1), raw_row[2 * A.raw_stride + b] - M2);
         vote_row[b] = (b == 0) ? 1e30f : v;
@@ -1141,7 +1368,6 @@ kernel void ink_sparse_select(
     threadgroup_barrier(mem_flags::mem_device);
 
     // 3. the sel_k-th largest vote, bit by bit
-    const uint K = uint(A.sel_k);
     uint T = 0u;
     for (int bit = 31; bit >= 0; --bit) {
         const uint cand = T | (1u << uint(bit));
@@ -1165,7 +1391,6 @@ kernel void ink_sparse_select(
     const uint eq_take = (eq_pre >= need) ? 0u : min(n_eq, need - eq_pre);
     uint out_tot;
     uint at = ink_tg_scan(n_gt + eq_take, sh_u, tid, &out_tot);
-    device int* sel_row = sel + ((size_t)m * INK_NKV + kh) * (size_t)A.sel_k;
     uint eq_seen = 0u;
     for (int b = r0; b < r1 && at < K; ++b) {
         const uint u = ink_ord(vote_row[b]);
@@ -1174,6 +1399,183 @@ kernel void ink_sparse_select(
             sel_row[at++] = b;
         }
     }
+}
+
+kernel void ink_sparse_select(
+    device const float* q_buf   [[buffer(0)]],  // [M, 24, 128]
+    device const half* bnd_c    [[buffer(1)]],
+    device const half* bnd_r    [[buffer(2)]],
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],  // [32, 8, 3, raw_stride] the three heads' bounds
+    device float* vote          [[buffer(6)]],  // [32, 8, raw_stride]
+    device int* sel             [[buffer(7)]],  // [32, 8, sel_k]
+    constant InkSparseArgs& A   [[buffer(8)]],
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_max[96];
+    threadgroup uint sh_u[33];
+    sparse_select_body<false, false>(q_buf, (device const uchar*)bnd_c, (device const uchar*)bnd_r, nullptr, slot_ids, pos_buf,
+                              raw, vote, sel, A, tgp, tid, sh_max, sh_u);
+}
+
+kernel void ink_sparse_select8(
+    device const float* q_buf   [[buffer(0)]],
+    device const uchar* bnd_c   [[buffer(1)]],  // int8 [max_slots, nblk_stride, 8, 128]
+    device const uchar* bnd_r   [[buffer(2)]],  // uint8
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],
+    device float* vote          [[buffer(6)]],
+    device int* sel             [[buffer(7)]],
+    constant InkSparseArgs& A   [[buffer(8)]],
+    device const float2* bnd_s  [[buffer(9)]],  // [max_slots, nblk_stride, 8] (scale of c, scale of r)
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_max[96];
+    threadgroup uint sh_u[33];
+    sparse_select_body<true, false>(q_buf, bnd_c, bnd_r, bnd_s, slot_ids, pos_buf, raw, vote, sel, A, tgp, tid, sh_max, sh_u);
+}
+
+// 0ics (INK_METAL_TUNED=1): the two selections with the votes in registers
+kernel void ink_sparse_select_r(
+    device const float* q_buf   [[buffer(0)]],
+    device const half* bnd_c    [[buffer(1)]],
+    device const half* bnd_r    [[buffer(2)]],
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],
+    device float* vote          [[buffer(6)]],
+    device int* sel             [[buffer(7)]],
+    constant InkSparseArgs& A   [[buffer(8)]],
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_max[96];
+    threadgroup uint sh_u[33];
+    sparse_select_body<false, true>(q_buf, (device const uchar*)bnd_c, (device const uchar*)bnd_r, nullptr, slot_ids, pos_buf,
+                                    raw, vote, sel, A, tgp, tid, sh_max, sh_u);
+}
+
+kernel void ink_sparse_select8_r(
+    device const float* q_buf   [[buffer(0)]],
+    device const uchar* bnd_c   [[buffer(1)]],
+    device const uchar* bnd_r   [[buffer(2)]],
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],
+    device float* vote          [[buffer(6)]],
+    device int* sel             [[buffer(7)]],
+    constant InkSparseArgs& A   [[buffer(8)]],
+    device const float2* bnd_s  [[buffer(9)]],
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_max[96];
+    threadgroup uint sh_u[33];
+    sparse_select_body<true, true>(q_buf, bnd_c, bnd_r, bnd_s, slot_ids, pos_buf, raw, vote, sel, A, tgp, tid, sh_max, sh_u);
+}
+
+// 0ics (INK_METAL_TUNED=1): step 1 of the selection over the whole GPU. grid (blocks / 256, 8 KV heads, M), 256 threads:
+// the three heads' bounds of 256 blocks (a simdgroup per block, as in the selection), and their maxima into mx with an
+// atomic max on the float's order (ink_sparse_select_s reads them, then puts 0 back).
+template <bool Q8>
+static inline void sparse_raw_body(
+    device const float* q_buf, device const uchar* bnd_c, device const uchar* bnd_r, device const float2* bnd_s,
+    device const int* slot_ids, device const int* pos_buf, device float* raw, device atomic_uint* mx,
+    constant InkSparseArgs& A, uint3 tgp, uint tid, threadgroup float* sh) {
+    const int m = int(tgp.z), kh = int(tgp.y);
+    const uint sg = tid / 32, lane = tid % 32;
+    const int nbf = (pos_buf[m] + 1 - A.tail) / 16;
+    if (nbf <= A.sel_k) return;
+    const int b0 = int(tgp.x) * 256;
+    if (b0 >= nbf) return;
+    const int b1 = min(nbf, b0 + 256);
+    const int slot = slot_ids[m];
+    const int h0 = kh * 3;
+    const float4 q0 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 0) * INK_HD))[lane];
+    const float4 q1 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 1) * INK_HD))[lane];
+    const float4 q2 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 2) * INK_HD))[lane];
+    const float4 a0 = abs(q0), a1 = abs(q1), a2 = abs(q2);
+    device float* raw_row = raw + ((size_t)m * INK_NKV + kh) * 3 * (size_t)A.raw_stride;
+    float mx0 = -INFINITY, mx1 = -INFINITY, mx2 = -INFINITY;
+    const size_t bbase = ((size_t)slot * A.nblk_stride) * INK_NKV + kh;
+    for (int b = b0 + int(sg); b < b1; b += 8) {
+        const size_t hb = bbase + (size_t)b * INK_NKV, o = hb * INK_HD;
+        float4 c4, r4;
+        if (Q8) {
+            const float2 sc = bnd_s[hb];
+            c4 = float4(((device const char4*)(bnd_c + o))[lane]) * sc.x;
+            r4 = float4(((device const uchar4*)(bnd_r + o))[lane]) * sc.y;
+        } else {
+            c4 = float4(((device const half4*)(bnd_c + 2 * o))[lane]);
+            r4 = float4(((device const half4*)(bnd_r + 2 * o))[lane]);
+        }
+        const float s0 = simd_sum(dot(q0, c4) + dot(a0, r4));
+        const float s1 = simd_sum(dot(q1, c4) + dot(a1, r4));
+        const float s2 = simd_sum(dot(q2, c4) + dot(a2, r4));
+        if (lane == 0) {
+            raw_row[b] = s0;
+            raw_row[A.raw_stride + b] = s1;
+            raw_row[2 * A.raw_stride + b] = s2;
+        }
+        mx0 = max(mx0, s0); mx1 = max(mx1, s1); mx2 = max(mx2, s2);
+    }
+    if (lane == 0) { sh[sg] = mx0; sh[8 + sg] = mx1; sh[16 + sg] = mx2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 3) {
+        float v = -INFINITY;
+        for (int i = 0; i < 8; ++i) v = max(v, sh[tid * 8 + i]);
+        atomic_fetch_max_explicit(&mx[((size_t)m * INK_NKV + kh) * 3 + tid], ink_ord(v), memory_order_relaxed);
+    }
+}
+
+kernel void ink_sparse_raw(
+    device const float* q_buf   [[buffer(0)]],
+    device const half* bnd_c    [[buffer(1)]],
+    device const half* bnd_r    [[buffer(2)]],
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],
+    device atomic_uint* mx      [[buffer(6)]],  // [32, 8, 3]
+    constant InkSparseArgs& A   [[buffer(7)]],
+    uint3 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[24];
+    sparse_raw_body<false>(q_buf, (device const uchar*)bnd_c, (device const uchar*)bnd_r, nullptr, slot_ids, pos_buf, raw, mx,
+                           A, tgp, tid, sh);
+}
+
+kernel void ink_sparse_raw8(
+    device const float* q_buf   [[buffer(0)]],
+    device const uchar* bnd_c   [[buffer(1)]],
+    device const uchar* bnd_r   [[buffer(2)]],
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],
+    device atomic_uint* mx      [[buffer(6)]],
+    constant InkSparseArgs& A   [[buffer(7)]],
+    device const float2* bnd_s  [[buffer(8)]],
+    uint3 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[24];
+    sparse_raw_body<true>(q_buf, bnd_c, bnd_r, bnd_s, slot_ids, pos_buf, raw, mx, A, tgp, tid, sh);
+}
+
+// steps 2-4 after ink_sparse_raw*: the votes from raw and the maxima in mx (no bounds read here)
+kernel void ink_sparse_select_s(
+    device const float* q_buf   [[buffer(0)]],
+    device const int* slot_ids  [[buffer(3)]],
+    device const int* pos_buf   [[buffer(4)]],
+    device float* raw           [[buffer(5)]],
+    device float* vote          [[buffer(6)]],
+    device int* sel             [[buffer(7)]],
+    constant InkSparseArgs& A   [[buffer(8)]],
+    device uint* mx             [[buffer(10)]],
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_max[96];
+    threadgroup uint sh_u[33];
+    sparse_select_body<false, true, true>(q_buf, nullptr, nullptr, nullptr, slot_ids, pos_buf, raw, vote, sel, A, tgp, tid,
+                                          sh_max, sh_u, mx);
 }
 
 // ============================================================================
@@ -1268,6 +1670,96 @@ kernel void ink_router_topk8_plan_m1(
         meta[5] = 72u;  meta[6] = 8u; meta[7] = 1u;   // 16-row/TG (sf4 gu, mx8 dn)
         meta[8] = 36u;  meta[9] = 8u; meta[10] = 1u;  // mm tiles / 32-pair/TG
         meta[11] = 36u; meta[12] = 8u; meta[13] = 1u; // 32-pair/TG (sf4 dn)
+    }
+}
+
+// 0ics (INK_METAL_TUNED=1): ink_router_topk8 and ink_moe_plan in one threadgroup for M = 2..8 (one barrier group
+// less a visit). Thread m < M takes row m's top 8 (the same serial scan as ink_router_topk8), then thread e plans
+// expert e over the M * 8 pairs as ink_moe_plan does (pairs in row order, tiles of 32).
+kernel void ink_router_topk8_plan_m8(
+    device const float* r_logits [[buffer(0)]],
+    device const float* r_bias   [[buffer(1)]],
+    device int* topk_idx         [[buffer(2)]],
+    device float* topk_w         [[buffer(3)]],
+    device int* uexp             [[buffer(4)]],
+    device int* uoff             [[buffer(5)]],
+    device int* ucnt             [[buffer(6)]],
+    device int* pair_list        [[buffer(7)]],
+    device uint* meta            [[buffer(8)]],
+    constant float& route_scale  [[buffer(9)]],
+    device uint2* tiles          [[buffer(10)]],
+    constant int& M              [[buffer(11)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh_prob[8][128];
+    threadgroup float sh_score[8][128];
+    threadgroup int sh_sel[64];
+    threadgroup int sg_u[4], sg_p[4], sg_t[4];
+    const float bias = r_bias[tid];
+    for (int m = 0; m < M; ++m) {
+        const float p = 1.0f / (1.0f + exp(-r_logits[(size_t)m * 128 + tid]));
+        const float sc = p + bias;
+        sh_prob[m][tid] = isfinite(p) ? p : 0.0f;
+        sh_score[m][tid] = isfinite(sc) ? sc : -1e29f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < M) {
+        const int m = int(tid);
+        int sel[8];
+        float pw[8];
+        float sum = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            int bi = -1;
+            float bs = -1e30f;
+            for (int e = 0; e < 128; ++e) {
+                const float s = sh_score[m][e];
+                if (s > bs) { bs = s; bi = e; }
+            }
+            if (bi < 0) bi = k;
+            sel[k] = bi;
+            pw[k] = sh_prob[m][bi];
+            sum += pw[k];
+            sh_score[m][bi] = -1e30f;
+        }
+        const float inv = route_scale / (sum + 1e-20f);
+        for (int k = 0; k < 8; ++k) {
+            topk_idx[(size_t)m * 8 + k] = sel[k];
+            topk_w[(size_t)m * 8 + k] = pw[k] * inv;
+            sh_sel[m * 8 + k] = sel[k];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int P = M * 8, e = int(tid);
+    int c = 0;
+    for (int i = 0; i < P; ++i) if (sh_sel[i] == e) ++c;
+    const int has = c > 0 ? 1 : 0;
+    const int nt = (c + 31) >> 5;
+    const int ex_u = simd_prefix_exclusive_sum(has);
+    const int ex_p = simd_prefix_exclusive_sum(c);
+    const int ex_t = simd_prefix_exclusive_sum(nt);
+    if (lane == 31) { sg_u[sg] = ex_u + has; sg_p[sg] = ex_p + c; sg_t[sg] = ex_t + nt; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int base_u = 0, base_p = 0, base_t = 0;
+    for (uint w = 0; w < sg; ++w) { base_u += sg_u[w]; base_p += sg_p[w]; base_t += sg_t[w]; }
+    const int pos_u = base_u + ex_u, pos_p = base_p + ex_p, pos_t = base_t + ex_t;
+    if (has) {
+        uexp[pos_u] = e; uoff[pos_u] = pos_p; ucnt[pos_u] = c;
+        int k = 0;
+        for (int i = 0; i < P; ++i) if (sh_sel[i] == e) pair_list[pos_p + k++] = i;
+        for (int ti = 0; ti < nt; ++ti) {
+            const int rem = min(32, c - ti * 32);
+            tiles[pos_t + ti] = uint2((uint(e) << 16) | uint(rem), uint(pos_p + ti * 32));
+        }
+    }
+    if (e == 127) {
+        const uint n_uniq = uint(base_u + ex_u + has);
+        const uint n_tiles = uint(base_t + ex_t + nt);
+        meta[0] = n_uniq; meta[1] = uint(P);
+        meta[2] = 144u; meta[3] = n_uniq; meta[4] = 1u;
+        meta[5] = 72u;  meta[6] = n_uniq; meta[7] = 1u;
+        meta[8] = 36u;  meta[9] = n_tiles; meta[10] = 1u;
+        meta[11] = 36u; meta[12] = n_uniq; meta[13] = 1u;
     }
 }
 

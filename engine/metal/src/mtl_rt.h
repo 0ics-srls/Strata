@@ -123,6 +123,9 @@ public:
     // A dependency graph in ONE concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
     // the dispatches between two barriers may overlap.  Returns the GPU time in seconds.
     double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t) -1);   // count: only the first `count` dispatches (the step profile's prefixes)
+    // 0ics: run_graph as one command buffer per piece [cuts[k-1], cuts[k]), each committed once encoded (GPU time from the
+    // first piece's start to the last one's end); a piece's first dispatch needs no barrier (a new buffer orders it).
+    double run_graph_pieces(const std::vector<Dispatch>& ds, const std::vector<size_t>& cuts);
     // run_graph on a SECOND queue, committed without waiting: the GPU may overlap it with work on the main queue (the two must touch
     // different buffers).  Returns a token; wait_async(token) blocks until it has completed (returns its GPU time in seconds).
     void* run_graph_async(const std::vector<Dispatch>& ds);
