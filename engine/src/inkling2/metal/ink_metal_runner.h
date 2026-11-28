@@ -215,6 +215,12 @@ struct InkMetalRunner {
     // 40 SWA visits -> ring [max_slots, 1024, 8, 128] FP16 per SWA visit
     // 8 Global visits -> linear [max_slots, max_ctx, 8, 128] FP16 per Global visit
     std::vector<mtl::Buffer> kv_k;        // [48]
+    // 0ics INK_METAL_KV8=1: the global visits' K/V in int8 (kv_k/kv_v hold bytes) and a float scale per token and
+    // KV head (kv_ks/kv_vs); the kernels that touch them come from the INK_KV8 builds of the ops and mpp libraries
+    std::vector<mtl::Buffer> kv_ks, kv_vs;
+    bool kv8 = false;
+    int lib_ops8 = -1, lib_mpp8 = -1;
+    mtl::Pipeline p8_store, p8_sink, p8_splitk, p8_bounds, p8_bounds8, p8_commit, p8_tree, p8_pf2;
     std::vector<mtl::Buffer> kv_v;        // [48]
     std::vector<int> visit_kv_stride;     // [48]: 1024 for SWA, max_ctx for global
 
@@ -356,7 +362,7 @@ struct InkMetalRunner {
         const char* en = std::getenv("INK_METAL_STEPPROF_KERNEL_NTH");
         int nth = en ? std::max(1, std::atoi(en)) : 1;
         for (size_t i = 0; i < n; ++i) {
-            if (!ds[i].p || ds[i].p->name.rfind(kname, 0) != 0) continue;
+            if (!ds[i].p || ds[i].p->name.substr(0, ds[i].p->name.find_first_of(" #(")) != kname) continue;
             if (--nth > 0) continue;
             std::vector<mtl::Dispatch> rep(kreps, ds[i]);
             for (auto& d : rep) d.barrier = true;
@@ -489,6 +495,20 @@ struct InkMetalRunner {
         p_relpos_gqa_splitk   = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk");
         p_relpos_gqa_splitk_red = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk_reduce");
         p_relpos_tree_gqa_splitk = cx->pipeline(lib_ops, "ink_relpos_tree_gqa_splitk");
+        if (lib_ops8 >= 0 && lib_mpp8 >= 0) {
+            kv8 = true;
+            p8_store   = cx->pipeline(lib_ops8, "ink_kv_norm_store_f16");
+            p8_sink    = cx->pipeline(lib_ops8, "ink_relpos_sink_gqa");
+            p8_splitk  = cx->pipeline(lib_ops8, "ink_relpos_gqa_splitk");
+            p8_bounds  = cx->pipeline(lib_ops8, "ink_kv_block_bounds");
+            p8_bounds8 = cx->pipeline(lib_ops8, "ink_kv_block_bounds8");
+            p8_commit  = cx->pipeline(lib_ops8, "ink_kv_tree_commit_f16");
+            p8_tree    = cx->pipeline(lib_ops8, "ink_relpos_tree_gqa_splitk");
+            p8_pf2     = cx->pipeline(lib_mpp8, "ink_mpp_relpos_gqa_pf2");
+            fprintf(stderr, "[ink_metal] global K/V cache in int8 (INK_METAL_KV8=1)\n");
+        } else if (lib_ops8 >= 0) {
+            fprintf(stderr, "[ink_metal] INK_METAL_KV8=1 needs the Metal 4 prefill kernels: K/V stay f16\n");
+        }
         p_kv_block_bounds     = cx->pipeline(lib_ops, "ink_kv_block_bounds");
         p_sparse_select       = cx->pipeline(lib_ops, "ink_sparse_select");
         p_kv_block_bounds8    = cx->pipeline(lib_ops, "ink_kv_block_bounds8");
@@ -573,6 +593,8 @@ struct InkMetalRunner {
         }
         kv_k.resize(c.n_visits);
         kv_v.resize(c.n_visits);
+        kv_ks.resize(c.n_visits);
+        kv_vs.resize(c.n_visits);
         visit_kv_stride.resize(c.n_visits);
         sc_hist_k.resize(c.n_visits);
         sc_hist_v.resize(c.n_visits);
@@ -590,10 +612,17 @@ struct InkMetalRunner {
             const int ip = c.phys_for_visit(v);
             const int stride = c.is_swa[ip] ? c.swa_win : max_ctx;
             visit_kv_stride[v] = stride;
-            const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * sizeof(uint16_t);
+            const bool kv8_here = kv8 && !c.is_swa[ip];
+            const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * (kv8_here ? 1 : sizeof(uint16_t));
             kv_k[v] = cx->alloc(kvb);
             kv_v[v] = cx->alloc(kvb);
             kv_bytes_tot += 2 * kvb;
+            if (kv8_here) {
+                const size_t sb = (size_t)max_slots * stride * c.n_kv * sizeof(float);
+                kv_ks[v] = cx->alloc(sb);
+                kv_vs[v] = cx->alloc(sb);
+                kv_bytes_tot += 2 * sb;
+            }
             const size_t tkvb = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
             tree_k[v] = cx->alloc(tkvb);
             tree_v[v] = cx->alloc(tkvb);
@@ -1202,6 +1231,29 @@ struct InkMetalRunner {
     }
 
     // Execute ONE complete 48-visit Inkling-2-Mini forward pass for batch `step` in a SINGLE Metal command buffer!
+    // 0ics INK_METAL_KV8: a dispatch that touches a global visit's K/V cache takes the INK_KV8 build of its kernel, and the
+    // scales at buffers 20 and 21 (the indices between are filled with a buffer the kernels do not read)
+    void kv8_fix(mtl::Dispatch& d, int visit, bool swa) {
+        if (!kv8 || swa) return;
+        const mtl::Pipeline* to = nullptr;
+        if (d.p == &p_kv_store_f16) to = &p8_store;
+        else if (d.p == &p_relpos_gqa) to = &p8_sink;
+        else if (d.p == &p_relpos_gqa_splitk) to = &p8_splitk;
+        else if (d.p == &p_kv_block_bounds) to = &p8_bounds;
+        else if (d.p == &p_kv_block_bounds8) to = &p8_bounds8;
+        else if (d.p == &p_kv_tree_commit_f16) to = &p8_commit;
+        else if (d.p == &p_relpos_tree_gqa_splitk) to = &p8_tree;
+        else if (d.p == &p_mpp_relpos_gqa_pf2 || d.p == &p_mpp_relpos_gqa_pf) to = &p8_pf2;
+        if (to == nullptr) {
+            fprintf(stderr, "[ink_metal] INK_METAL_KV8: no int8 build of %s\n", d.p ? d.p->name.c_str() : "?");
+            std::abort();
+        }
+        d.p = to;
+        while (d.args.size() < 20) d.args.push_back(mtl::Arg::B(kv_ks[visit]));
+        d.args.push_back(mtl::Arg::B(kv_ks[visit]));
+        d.args.push_back(mtl::Arg::B(kv_vs[visit]));
+    }
+
     // 0ics INK_METAL_HOSTPROF=1: host time a step (building the dispatches, run_graph's wall time against the GPU's, after)
     struct HostProf { double build = 0, run = 0, gpu = 0, post = 0; int n = 0; } hostprof;
     bool forward_batch(const InkBatchStep& step, float* logits_out, int32_t* argmax_out, std::string& err) {
@@ -1627,6 +1679,7 @@ struct InkMetalRunner {
                                 mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
                                 mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
                                 mtl::Arg::V(swa_i), mtl::Arg::V(visit_kv_stride[visit])};
+                    kv8_fix(dkv, visit, is_swa);
                     ds.push_back(std::move(dkv));
                 }
                 // 0ics INK_METAL_SPARSE: bounds of the blocks that left the tail (keys already in the main cache)
@@ -1640,6 +1693,7 @@ struct InkMetalRunner {
                         db.args = {mtl::Arg::B(kv_k[visit]), mtl::Arg::B(bnd_c[visit]), mtl::Arg::B(bnd_r[visit]),
                                    mtl::Arg::V(ba)};
                         if (sparse_q8) db.args.push_back(mtl::Arg::B(bnd_s[visit]));
+                        kv8_fix(db, visit, is_swa);
                         ds.push_back(std::move(db));
                     }
                 }
@@ -1668,6 +1722,7 @@ struct InkMetalRunner {
                                mtl::Arg::B(tree_k[visit]), mtl::Arg::B(tree_v[visit]),
                                mtl::Arg::B(b_pos), mtl::Arg::B(b_tree_anc_mask),
                                mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml), mtl::Arg::V(ta)};
+                    kv8_fix(d1, visit, is_swa);
                     ds.push_back(std::move(d1));
                     mtl::Dispatch d2;
                     d2.p = &p_relpos_gqa_splitk_red;
@@ -1712,6 +1767,7 @@ struct InkMetalRunner {
                                    mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn),
                                    mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
                                    mtl::Arg::B(b_attn_out), mtl::Arg::V(ma)};
+                        kv8_fix(da, visit, is_swa);
                         ds.push_back(std::move(da));
                     } else {
                         InkAttnArgs aa{};
@@ -1721,6 +1777,7 @@ struct InkMetalRunner {
                         aa.rel_extent = c.rel_extent;
                         aa.kv_stride = visit_kv_stride[visit];
                         aa.kv_fp8 = 0;
+                        aa.pad3 = tuned ? 1 : 0;   // 0ics: far keys take the bias of rel_extent computed once (ink_relpos_gqa_splitk)
                         aa.scale = 1.0f / std::sqrt((float)c.head_dim);
                         int max_p = 0;
                         for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
@@ -1779,6 +1836,7 @@ struct InkMetalRunner {
                                        mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
                                        mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml), mtl::Arg::V(aa),
                                        mtl::Arg::B(b_sp_sel)};
+                            kv8_fix(d1, visit, is_swa);
                             ds.push_back(std::move(d1));
                             mtl::Dispatch d2;
                             d2.p = &p_relpos_gqa_splitk_red;
@@ -1797,6 +1855,7 @@ struct InkMetalRunner {
                                        mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
                                        mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
                                        mtl::Arg::B(b_attn_out), mtl::Arg::V(aa)};
+                            kv8_fix(da, visit, is_swa);
                             ds.push_back(std::move(da));
                         }
                     }
@@ -2738,6 +2797,7 @@ struct InkMetalRunner {
                           mtl::Arg::B(kv_k[v]), mtl::Arg::B(kv_v[v]),
                           mtl::Arg::B(b_tree_path), mtl::Arg::V(slot), mtl::Arg::V(anchor_pos),
                           mtl::Arg::V(swa_i), mtl::Arg::V(visit_kv_stride[v])};
+                kv8_fix(d, v, swa_i != 0);
                 ds.push_back(std::move(d));
             }
             auto push_sc_commit = [&](const mtl::Buffer& raw_b, const mtl::Buffer& hist_b, int C_ch) {

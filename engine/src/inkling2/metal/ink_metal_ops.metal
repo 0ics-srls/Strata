@@ -22,6 +22,38 @@ using namespace metal;
 #define INK_DREL 16
 #define INK_RMS_EPS 1e-6f
 
+// 0ics INK_METAL_KV8=1: the global layers' K/V cache in int8, one float scale (max|x| / 127) per token and KV head.
+// The library is compiled a second time with INK_KV8 defined; its pipelines serve the global visits only.
+#ifdef INK_KV8
+typedef char ink_kv_t;
+#define INK_KV_LD4(p, sc, off, lane) (float4(((device const char4*)((p) + (off)))[lane]) * (sc)[(off) >> 7])
+#define INK_KV_AT(p, sc, i) (float((p)[i]) * (sc)[(i) >> 7])
+#define INK_KV_SC_ARGS device float* k_sc [[buffer(20)]], device float* v_sc [[buffer(21)]],
+#define INK_KSC k_sc
+#define INK_VSC v_sc
+#else
+typedef half ink_kv_t;
+#define INK_KV_LD4(p, sc, off, lane) float4(((device const half4*)((p) + (off)))[lane])
+#define INK_KV_AT(p, sc, i) float((p)[i])
+#define INK_KV_SC_ARGS
+#define INK_KSC nullptr
+#define INK_VSC nullptr
+#endif
+
+#ifdef INK_KV8
+// one (token, head) row of 128 values over the 128 threads of the threadgroup, into int8 and its scale
+static inline void ink_kv_store8(device char* cache, device float* sc, size_t off, float x, threadgroup float* sh, uint tid) {
+    const float mx = simd_max(abs(x));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tid & 31u) == 0u) sh[tid >> 5] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
+    const float s = max(m, 1e-30f) / 127.0f;
+    cache[off] = char(int(clamp(rint(x / s), -127.0f, 127.0f)));
+    if (tid == 0) sc[off >> 7] = s;
+}
+#endif
+
 static inline float ops_bf16_to_f32(ushort b) { return as_type<float>(uint(b) << 16); }
 
 static inline float ops_tg_sum(float v, threadgroup float* sh, uint tid, uint nthr) {
@@ -825,12 +857,13 @@ kernel void ink_qr_clip_tau(
 kernel void ink_kv_norm_store_f16(
     device const float* k_in   [[buffer(0)]],
     device const float* v_in   [[buffer(1)]],
-    device half* k_cache       [[buffer(2)]],
-    device half* v_cache       [[buffer(3)]],
+    device ink_kv_t* k_cache       [[buffer(2)]],
+    device ink_kv_t* v_cache       [[buffer(3)]],
     device const int* slot_ids [[buffer(4)]],
     device const int* pos_buf  [[buffer(5)]],
     constant int& is_swa       [[buffer(6)]],
     constant int& kv_stride    [[buffer(7)]],
+    INK_KV_SC_ARGS
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     threadgroup float sh[4];
@@ -850,8 +883,13 @@ kernel void ink_kv_norm_store_f16(
     const float vfac = rsqrt(vss / float(INK_HD) + INK_RMS_EPS);
 
     const size_t dst_off = (((size_t)slot * kv_stride + kpos) * INK_NKV + kh) * INK_HD + tid;
+#ifdef INK_KV8
+    ink_kv_store8(k_cache, k_sc, dst_off, kv * kfac, sh, tid);
+    ink_kv_store8(v_cache, v_sc, dst_off, vv * vfac, sh, tid);
+#else
     k_cache[dst_off] = half(kv * kfac);
     v_cache[dst_off] = half(vv * vfac);
+#endif
 }
 
 // ============================================================================
@@ -894,12 +932,13 @@ kernel void ink_relpos_sink_gqa(
     device const half* rel_proj_t    [[buffer(2)]],  // [1025, 16] transposed half (L1-hot coalesced!)
     device const float* sinks_buf    [[buffer(3)]],  // [M, 24]
     device const float* gate_buf     [[buffer(4)]],  // [M, 24, 128]
-    device const half* k_cache       [[buffer(5)]],  // [max_slots, kv_stride, 8, 128]
-    device const half* v_cache       [[buffer(6)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* k_cache       [[buffer(5)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* v_cache       [[buffer(6)]],  // [max_slots, kv_stride, 8, 128]
     device const int* slot_ids       [[buffer(7)]],  // [M]
     device const int* pos_buf        [[buffer(8)]],  // [M]
     device float* attn_out           [[buffer(9)]],  // [M, 24, 128]
     constant InkAttnArgs& A          [[buffer(10)]],
+    INK_KV_SC_ARGS
     uint2 tgp  [[threadgroup_position_in_grid]],
     uint sg    [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]) {
@@ -934,7 +973,7 @@ kernel void ink_relpos_sink_gqa(
     for (int k = k_start + int(sg); k < k_end; k += 4) {
         const int kidx = A.is_swa ? (k & 1023) : k;
         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
-        const float4 kv = float4(((device const half4*)(k_cache + kv_off))[lane]);
+        const float4 kv = INK_KV_LD4(k_cache, k_sc, kv_off, lane);
         float sc = simd_sum(dot(qv, kv));
 
         // RelPos bias: coalesced 32-byte L1-hot load from rel_proj_t[dist, 0..15]!
@@ -948,7 +987,7 @@ kernel void ink_relpos_sink_gqa(
         const float p = exp(sc - mn);
         l_sum = l_sum * corr + p;
         m_max = mn;
-        const float4 vv = float4(((device const half4*)(v_cache + kv_off))[lane]);
+        const float4 vv = INK_KV_LD4(v_cache, v_sc, kv_off, lane);
         o_acc = o_acc * corr + p * vv;
     }
 
@@ -986,14 +1025,15 @@ kernel void ink_relpos_gqa_splitk(
     device const float* q_buf        [[buffer(0)]],  // [M, 24, 128]
     device const float* r_buf        [[buffer(1)]],  // [M, 24, 16]
     device const half* rel_proj_t    [[buffer(2)]],  // [1025, 16]
-    device const half* k_cache       [[buffer(3)]],  // [max_slots, kv_stride, 8, 128]
-    device const half* v_cache       [[buffer(4)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* k_cache       [[buffer(3)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* v_cache       [[buffer(4)]],  // [max_slots, kv_stride, 8, 128]
     device const int* slot_ids       [[buffer(5)]],  // [M]
     device const int* pos_buf        [[buffer(6)]],  // [M]
     device float* part_o             [[buffer(7)]],  // [M, 24, S_PARTS, 128]
     device float* part_ml            [[buffer(8)]],  // [M, 24, S_PARTS, 2]
     constant InkAttnArgs& A          [[buffer(9)]],
     device const int* sel            [[buffer(10)]], // 0ics: [M, 8, sel_k] ascending block indices (ink_sparse_select)
+    INK_KV_SC_ARGS
     uint3 tgp  [[threadgroup_position_in_grid]],
     uint sg    [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]) {
@@ -1037,31 +1077,43 @@ kernel void ink_relpos_gqa_splitk(
     float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f);
 
     const size_t slot_kv_base = (size_t)slot * A.kv_stride;
+    // 0ics (A.pad3 & 1, INK_METAL_TUNED=1): a key at least rel_extent back has the bias of distance rel_extent, the
+    // same three sums every time: computed once here with the same expression (the result is unchanged bit for bit),
+    // so a far key costs 3 reductions instead of 6
+    const bool far_fast = (A.pad3 & 1) != 0;
+    float rbf0 = 0.0f, rbf1 = 0.0f, rbf2 = 0.0f;
+    if (far_fast) {
+        const float rpf = (lane < 16) ? float(rel_proj_t[(size_t)A.rel_extent * 16 + lane]) : 0.0f;
+        rbf0 = simd_sum((lane < 16) ? (sh_r[0][lane] * rpf) : 0.0f);
+        rbf1 = simd_sum((lane < 16) ? (sh_r[1][lane] * rpf) : 0.0f);
+        rbf2 = simd_sum((lane < 16) ? (sh_r[2][lane] * rpf) : 0.0f);
+    }
     for (int vk = p_start + int(sg); vk < p_end; vk += 4) {
         const int k = !sparse ? k_lo + vk : (vk < picked ? row_sel[vk >> 4] * 16 + (vk & 15) : far + vk - picked);
         const int kidx = A.is_swa ? (k & 1023) : k;
         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
-        const float4 kv = float4(((device const half4*)(k_cache + kv_off))[lane]);
-        const float4 vv = float4(((device const half4*)(v_cache + kv_off))[lane]);
+        const float4 kv = INK_KV_LD4(k_cache, k_sc, kv_off, lane);
+        const float4 vv = INK_KV_LD4(v_cache, v_sc, kv_off, lane);
         const int dist = min(qpos - k, A.rel_extent);
-        const float rp = (lane < 16) ? float(rel_proj_t[(size_t)dist * 16 + lane]) : 0.0f;
+        const bool is_far = far_fast && dist == A.rel_extent;
+        const float rp = (!is_far && lane < 16) ? float(rel_proj_t[(size_t)dist * 16 + lane]) : 0.0f;
 
         {
-            const float sc = simd_sum(dot(q0, kv)) + simd_sum((lane < 16) ? (sh_r[0][lane] * rp) : 0.0f);
+            const float sc = simd_sum(dot(q0, kv)) + (is_far ? rbf0 : simd_sum((lane < 16) ? (sh_r[0][lane] * rp) : 0.0f));
             const float mn = max(m0, sc);
             const float corr = exp(m0 - mn);
             const float p = exp(sc - mn);
             l0 = l0 * corr + p; m0 = mn; o0 = o0 * corr + p * vv;
         }
         {
-            const float sc = simd_sum(dot(q1, kv)) + simd_sum((lane < 16) ? (sh_r[1][lane] * rp) : 0.0f);
+            const float sc = simd_sum(dot(q1, kv)) + (is_far ? rbf1 : simd_sum((lane < 16) ? (sh_r[1][lane] * rp) : 0.0f));
             const float mn = max(m1, sc);
             const float corr = exp(m1 - mn);
             const float p = exp(sc - mn);
             l1 = l1 * corr + p; m1 = mn; o1 = o1 * corr + p * vv;
         }
         {
-            const float sc = simd_sum(dot(q2, kv)) + simd_sum((lane < 16) ? (sh_r[2][lane] * rp) : 0.0f);
+            const float sc = simd_sum(dot(q2, kv)) + (is_far ? rbf2 : simd_sum((lane < 16) ? (sh_r[2][lane] * rp) : 0.0f));
             const float mn = max(m2, sc);
             const float corr = exp(m2 - mn);
             const float p = exp(sc - mn);
@@ -1155,17 +1207,18 @@ struct InkBoundsArgs {
 
 // grid (blocks, 8 KV heads), 128 threads: one dimension each
 kernel void ink_kv_block_bounds(
-    device const half* k_cache [[buffer(0)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* k_cache [[buffer(0)]],  // [max_slots, kv_stride, 8, 128]
     device half* bnd_c         [[buffer(1)]],  // [max_slots, nblk_stride, 8, 128]
     device half* bnd_r         [[buffer(2)]],
     constant InkBoundsArgs& A  [[buffer(3)]],
+    INK_KV_SC_ARGS
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     const int b = A.blk0 + int(tgp.x), kh = int(tgp.y);
     const size_t base = (size_t)A.slot * A.kv_stride + (size_t)b * 16;
     float lo = INFINITY, hi = -INFINITY;
     for (int j = 0; j < 16; ++j) {
-        const float v = float(k_cache[((base + j) * INK_NKV + kh) * INK_HD + tid]);
+        const float v = INK_KV_AT(k_cache, k_sc, ((base + j) * INK_NKV + kh) * INK_HD + tid);
         lo = min(lo, v);
         hi = max(hi, v);
     }
@@ -1178,11 +1231,12 @@ kernel void ink_kv_block_bounds(
 // (sc = max|c| / 127 over the head's 128 dims), and r grows by the rounding error of c before it is rounded UP in
 // uint8 (sr = max r / 254 with a margin): [c' - r', c' + r'] holds [c - r, c + r], so the bound stays an upper bound.
 kernel void ink_kv_block_bounds8(
-    device const half* k_cache [[buffer(0)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* k_cache [[buffer(0)]],  // [max_slots, kv_stride, 8, 128]
     device char* bnd_c         [[buffer(1)]],  // [max_slots, nblk_stride, 8, 128]
     device uchar* bnd_r        [[buffer(2)]],
     constant InkBoundsArgs& A  [[buffer(3)]],
     device float2* bnd_s       [[buffer(4)]],  // [max_slots, nblk_stride, 8]
+    INK_KV_SC_ARGS
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     threadgroup float sh[4];
@@ -1191,7 +1245,7 @@ kernel void ink_kv_block_bounds8(
     const size_t base = (size_t)A.slot * A.kv_stride + (size_t)b * 16;
     float lo = INFINITY, hi = -INFINITY;
     for (int j = 0; j < 16; ++j) {
-        const float v = float(k_cache[((base + j) * INK_NKV + kh) * INK_HD + tid]);
+        const float v = INK_KV_AT(k_cache, k_sc, ((base + j) * INK_NKV + kh) * INK_HD + tid);
         lo = min(lo, v);
         hi = max(hi, v);
     }
@@ -1983,13 +2037,14 @@ kernel void ink_kv_store_tree_f16(
 kernel void ink_kv_tree_commit_f16(
     device const half* tree_k  [[buffer(0)]],
     device const half* tree_v  [[buffer(1)]],
-    device half* k_cache       [[buffer(2)]],
-    device half* v_cache       [[buffer(3)]],
+    device ink_kv_t* k_cache       [[buffer(2)]],
+    device ink_kv_t* v_cache       [[buffer(3)]],
     device const int* path_ids [[buffer(4)]],
     constant int& slot         [[buffer(5)]],
     constant int& anchor_pos   [[buffer(6)]],
     constant int& is_swa       [[buffer(7)]],
     constant int& kv_stride    [[buffer(8)]],
+    INK_KV_SC_ARGS
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     const int i = int(tgp.x), kh = int(tgp.y);
@@ -1998,8 +2053,14 @@ kernel void ink_kv_tree_commit_f16(
     const int kpos = is_swa ? (pos & 1023) : pos;
     const size_t src_off = ((size_t)node * INK_NKV + kh) * INK_HD + tid;
     const size_t dst_off = (((size_t)slot * kv_stride + kpos) * INK_NKV + kh) * INK_HD + tid;
+#ifdef INK_KV8
+    threadgroup float sh[4];
+    ink_kv_store8(k_cache, k_sc, dst_off, float(tree_k[src_off]), sh, tid);
+    ink_kv_store8(v_cache, v_sc, dst_off, float(tree_v[src_off]), sh, tid);
+#else
     k_cache[dst_off] = tree_k[src_off];
     v_cache[dst_off] = tree_v[src_off];
+#endif
 }
 
 struct InkTreeAttnArgs {
@@ -2021,8 +2082,8 @@ kernel void ink_relpos_tree_gqa_splitk(
     device const float* q_buf     [[buffer(0)]],
     device const float* r_buf     [[buffer(1)]],
     device const half* rel_proj_t [[buffer(2)]],
-    device const half* k_cache    [[buffer(3)]],
-    device const half* v_cache    [[buffer(4)]],
+    device const ink_kv_t* k_cache    [[buffer(3)]],
+    device const ink_kv_t* v_cache    [[buffer(4)]],
     device const half* tree_k     [[buffer(5)]],
     device const half* tree_v     [[buffer(6)]],
     device const int* pos_buf     [[buffer(7)]],
@@ -2030,6 +2091,7 @@ kernel void ink_relpos_tree_gqa_splitk(
     device float* part_o          [[buffer(9)]],
     device float* part_ml         [[buffer(10)]],
     constant InkTreeAttnArgs& A   [[buffer(11)]],
+    INK_KV_SC_ARGS
     uint3 tgp  [[threadgroup_position_in_grid]],
     uint sg    [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]) {
@@ -2068,8 +2130,8 @@ kernel void ink_relpos_tree_gqa_splitk(
     for (int k = p_start + int(sg); k < p_end; k += 4) {
         const int kidx = A.is_swa ? (k & 1023) : k;
         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
-        const float4 kv = float4(((device const half4*)(k_cache + kv_off))[lane]);
-        const float4 vv = float4(((device const half4*)(v_cache + kv_off))[lane]);
+        const float4 kv = INK_KV_LD4(k_cache, k_sc, kv_off, lane);
+        const float4 vv = INK_KV_LD4(v_cache, v_sc, kv_off, lane);
         const int dist = min(qpos - k, A.rel_extent);
         const float rp = (lane < 16) ? float(rel_proj_t[(size_t)dist * 16 + lane]) : 0.0f;
         {

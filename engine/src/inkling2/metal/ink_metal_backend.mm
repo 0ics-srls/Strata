@@ -39,6 +39,18 @@ inline bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::
         if (lib_mpp < 0) fprintf(stderr, "[ink_metal] Metal 4 MPP optional compile skipped: %s\n", mwhy.c_str());
     }
 #endif
+    // 0ics INK_METAL_KV8=1: the ops and mpp libraries again with INK_KV8 (the global visits' int8 K/V kernels)
+    if (const char* e8 = std::getenv("INK_METAL_KV8"); e8 && e8[0] == '1') {
+        const std::string def = "#define INK_KV8 1\n";
+        lib_ops8 = cx->compile_try({}, def + kInkMetalOpsSrc, false, &why);
+        if (lib_ops8 < 0) { err = "ops MSL (INK_KV8): " + why; return false; }
+#ifdef INK_METAL_HAS_MPP_SRC
+        if (lib_mpp >= 0) {
+            lib_mpp8 = cx->compile_try({}, def + kInkMetalMppSrc, false, &why);
+            if (lib_mpp8 < 0) { err = "mpp MSL (INK_KV8): " + why; return false; }
+        }
+#endif
+    }
     return true;
 #else
     std::string why;
@@ -55,6 +67,15 @@ inline bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::
         std::string mwhy;
         lib_mpp = cx->compile_try({kernel_dir + "/ink_metal_mpp.metal"}, "", false, &mwhy);
         if (lib_mpp < 0) fprintf(stderr, "[ink_metal] Metal 4 MPP optional compile skipped: %s\n", mwhy.c_str());
+    }
+    // 0ics INK_METAL_KV8=1: the ops and mpp libraries again with INK_KV8 (the global visits' int8 K/V kernels)
+    if (const char* e8 = std::getenv("INK_METAL_KV8"); e8 && e8[0] == '1') {
+        lib_ops8 = cx->compile_try({kernel_dir + "/ink_metal_ops.metal"}, "#define INK_KV8 1\n", false, &why);
+        if (lib_ops8 < 0) { err = "ops MSL (INK_KV8): " + why; return false; }
+        if (lib_mpp >= 0) {
+            lib_mpp8 = cx->compile_try({kernel_dir + "/ink_metal_mpp.metal"}, "#define INK_KV8 1\n", false, &why);
+            if (lib_mpp8 < 0) { err = "mpp MSL (INK_KV8): " + why; return false; }
+        }
     }
     return true;
 #endif

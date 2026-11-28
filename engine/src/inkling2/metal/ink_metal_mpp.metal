@@ -11,6 +11,24 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
+// 0ics INK_METAL_KV8=1: the global layers' K/V cache in int8, one float scale (max|x| / 127) per token and KV head.
+// The library is compiled a second time with INK_KV8 defined; its pipelines serve the global visits only.
+#ifdef INK_KV8
+typedef char ink_kv_t;
+#define INK_KV_LD4(p, sc, off, lane) (float4(((device const char4*)((p) + (off)))[lane]) * (sc)[(off) >> 7])
+#define INK_KV_AT(p, sc, i) (float((p)[i]) * (sc)[(i) >> 7])
+#define INK_KV_SC_ARGS device float* k_sc [[buffer(20)]], device float* v_sc [[buffer(21)]],
+#define INK_KSC k_sc
+#define INK_VSC v_sc
+#else
+typedef half ink_kv_t;
+#define INK_KV_LD4(p, sc, off, lane) float4(((device const half4*)((p) + (off)))[lane])
+#define INK_KV_AT(p, sc, i) float((p)[i])
+#define INK_KV_SC_ARGS
+#define INK_KSC nullptr
+#define INK_VSC nullptr
+#endif
+
 // ---- Shared codec helpers (kept self-contained so ink_metal_mpp.metal compiles standalone!) ----
 constant float kMppE2M1[16] = {
      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
@@ -869,10 +887,11 @@ kernel void ink_mpp_relpos_gqa_pf(
     device const half* rel_proj_t   [[buffer(2)]],  // [1025, 16] transposed half (L1-hot!)
     device const float* sinks_buf   [[buffer(3)]],  // [M, 24]
     device const float* gate_buf    [[buffer(4)]],  // [M, 24, 128]
-    device const half* k_cache      [[buffer(5)]],  // [max_slots, kv_stride, 8, 128]
-    device const half* v_cache      [[buffer(6)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* k_cache      [[buffer(5)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* v_cache      [[buffer(6)]],  // [max_slots, kv_stride, 8, 128]
     device float* attn_out          [[buffer(7)]],  // [M, 24, 128]
     constant InkMppAttnArgs& A      [[buffer(8)]],
+    INK_KV_SC_ARGS
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     threadgroup half sKV[64 * 128];   // 16 KB: holds K[64,128], then sS[32,64] (8KB float), then V[64,128], then sO[32,128] (16KB float)
@@ -1052,19 +1071,60 @@ kernel void ink_mpp_relpos_gqa_pf(
 
 // 0ics: a 64 x 128 tile of the K or V cache into 8 uint4 registers a thread (zeros past k_max), the layout the
 // prefill attention stages into threadgroup memory
-static inline void pf_load_tile(device const half* cache, size_t slot_kv_base, int kh, int k0, int k_max, bool is_swa,
-                                uint tid, thread uint4* regs) {
+static inline void pf_load_tile(device const ink_kv_t* cache, device const float* sc, size_t slot_kv_base, int kh, int k0,
+                                int k_max, bool is_swa, uint tid, thread uint4* regs) {
+    (void)sc;
     for (int p = 0; p < 8; ++p) {
         const uint idx = uint(p * 128) + tid;
         const int kpos = k0 + int(idx >> 4);
         uint4 v = uint4(0u);
         if (kpos < k_max) {
             const int kidx = is_swa ? (kpos & 1023) : kpos;
-            v = *((device const uint4*)(cache + ((slot_kv_base + kidx) * 8 + kh) * 128 + ((idx & 15u) << 3)));
+            const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + ((idx & 15u) << 3);
+#ifdef INK_KV8
+            // the 8 raw int8 values (converted at staging, pf_stage: using them here would wait for the load)
+            v.xy = *((device const uint2*)(cache + off));
+#else
+            v = *((device const uint4*)(cache + off));
+#endif
         }
         regs[p] = v;
     }
 }
+
+// a tile from registers into threadgroup memory as half (INK_KV8: the int8 values to the same integers in half, the
+// scales act on the scores and the probabilities; byte ^ 0x80 is u in 0..255, the half 0x6400 | u is 1024 + u)
+static inline void pf_stage(threadgroup half* sKV, thread const uint4* regs, uint tid) {
+    for (int p = 0; p < 8; ++p) {
+        const uint idx = uint(p * 128) + tid;
+#ifdef INK_KV8
+        const uint2 w = regs[p].xy ^ uint2(0x80808080u);
+        const half2 a0 = as_type<half2>((w.x & 0x00FF00FFu) | 0x64006400u) - half2(1152.0h);
+        const half2 b0 = as_type<half2>(((w.x >> 8) & 0x00FF00FFu) | 0x64006400u) - half2(1152.0h);
+        const half2 a1 = as_type<half2>((w.y & 0x00FF00FFu) | 0x64006400u) - half2(1152.0h);
+        const half2 b1 = as_type<half2>(((w.y >> 8) & 0x00FF00FFu) | 0x64006400u) - half2(1152.0h);
+        const uint4 h = uint4(as_type<uint2>(half4(a0.x, b0.x, a0.y, b0.y)), as_type<uint2>(half4(a1.x, b1.x, a1.y, b1.y)));
+#else
+        const uint4 h = regs[p];
+#endif
+        *((threadgroup uint4*)(sKV + (idx >> 4) * 128u + ((idx & 15u) << 3))) = h;
+    }
+}
+
+#ifdef INK_KV8
+// the K and V scales of the 64 keys of a tile: thread tid < 64 holds key k0 + tid's (0 past k_max)
+static inline void pf_load_scales(device const float* ksc, device const float* vsc, size_t slot_kv_base, int kh, int k0,
+                                  int k_max, bool is_swa, uint tid, thread float& ks, thread float& vs) {
+    ks = 0.0f;
+    vs = 0.0f;
+    const int kpos = k0 + int(tid);
+    if (tid < 64u && kpos < k_max) {
+        const size_t row = (slot_kv_base + (is_swa ? (kpos & 1023) : kpos)) * 8 + kh;
+        ks = ksc[row];
+        vs = vsc[row];
+    }
+}
+#endif
 
 // 0ics (INK_METAL_TUNED=1): ink_mpp_relpos_gqa_pf with (1) the next tile's K and this tile's V loaded into registers
 // while the matmuls and the softmax run (the original waits for every load), and (2) far tiles (every key at least
@@ -1077,10 +1137,11 @@ kernel void ink_mpp_relpos_gqa_pf2(
     device const half* rel_proj_t   [[buffer(2)]],  // [1025, 16] transposed half (L1-hot!)
     device const float* sinks_buf   [[buffer(3)]],  // [M, 24]
     device const float* gate_buf    [[buffer(4)]],  // [M, 24, 128]
-    device const half* k_cache      [[buffer(5)]],  // [max_slots, kv_stride, 8, 128]
-    device const half* v_cache      [[buffer(6)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* k_cache      [[buffer(5)]],  // [max_slots, kv_stride, 8, 128]
+    device const ink_kv_t* v_cache      [[buffer(6)]],  // [max_slots, kv_stride, 8, 128]
     device float* attn_out          [[buffer(7)]],  // [M, 24, 128]
     constant InkMppAttnArgs& A      [[buffer(8)]],
+    INK_KV_SC_ARGS
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]]) {
     threadgroup half sKV[64 * 128];   // 16 KB: holds K[64,128], then sS[32,64] (8KB float), then V[64,128], then sO[32,128] (16KB float)
@@ -1125,6 +1186,10 @@ kernel void ink_mpp_relpos_gqa_pf2(
         if (accO.is_valid_element(i)) accO[i] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float sFar[32];
+#ifdef INK_KV8
+    threadgroup float sKs[64], sVs[64];   // the tile's scales: the scores times sKs, the probabilities times sVs
+    float ksr, vsr;
+#endif
     if (tid < 32u) {
         const int r = int(tid);
         const float4 rf0 = float4(*((threadgroup half4*)(sR + r * 16 + 0))), rf1 = float4(*((threadgroup half4*)(sR + r * 16 + 4)));
@@ -1138,14 +1203,17 @@ kernel void ink_mpp_relpos_gqa_pf2(
     const int k_max = qpos0 + q_valid;  // exclusive
     const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
     uint4 kreg[8], vreg[8];
-    pf_load_tile(k_cache, slot_kv_base, kh, k_min, k_max, A.is_swa != 0, tid, kreg);
+    pf_load_tile(k_cache, INK_KSC, slot_kv_base, kh, k_min, k_max, A.is_swa != 0, tid, kreg);
+#ifdef INK_KV8
+    pf_load_scales(k_sc, v_sc, slot_kv_base, kh, k_min, k_max, A.is_swa != 0, tid, ksr, vsr);
+#endif
 
     for (int k0 = k_min; k0 < k_max; k0 += 64) {
         // 1. Stage K[64, 128] (already in registers) into sKV
-        for (int p = 0; p < 8; ++p) {
-            const uint idx = uint(p * 128) + tid;
-            *((threadgroup uint4*)(sKV + (idx >> 4) * 128u + ((idx & 15u) << 3))) = kreg[p];
-        }
+        pf_stage(sKV, kreg, tid);
+#ifdef INK_KV8
+        if (tid < 64u) { sKs[tid] = ksr; sVs[tid] = vsr; }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // 2. S[32, 64] = Q[32, 128] @ K[64, 128]^T in cooperative tensor registers!
@@ -1154,7 +1222,7 @@ kernel void ink_mpp_relpos_gqa_pf2(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         accS.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        pf_load_tile(v_cache, slot_kv_base, kh, k0, k_max, A.is_swa != 0, tid, vreg);   // in flight during the softmax
+        pf_load_tile(v_cache, INK_VSC, slot_kv_base, kh, k0, k_max, A.is_swa != 0, tid, vreg);   // in flight during the softmax
         const bool far = !A.is_swa && (k0 + 63) <= (qpos0 - A.rel_extent);
 
         // 3. Add RelPos bias + Causal/SWA mask + Deferred-Sink Online Softmax -> sP[32, 64]
@@ -1174,7 +1242,11 @@ kernel void ink_mpp_relpos_gqa_pf2(
             float mx = -INFINITY;
             const float rbf = sFar[r];
             for (int e = 0; e < 16 && far; ++e) {
+#ifdef INK_KV8
+                const float x = r_ok ? (sF[r * 64 + lane4 * 16 + e] * sKs[lane4 * 16 + e] + rbf) : -INFINITY;
+#else
                 const float x = r_ok ? (sF[r * 64 + lane4 * 16 + e] + rbf) : -INFINITY;
+#endif
                 vals[e] = x;
                 mx = max(mx, x);
             }
@@ -1187,7 +1259,11 @@ kernel void ink_mpp_relpos_gqa_pf2(
                     device const half4* rp = (device const half4*)(rel_proj_t + (size_t)dist * 16);
                     const float rb = dot(rf0, float4(rp[0])) + dot(rf1, float4(rp[1]))
                                    + dot(rf2, float4(rp[2])) + dot(rf3, float4(rp[3]));
+#ifdef INK_KV8
+                    x = sF[r * 64 + j] * sKs[j] + rb;
+#else
                     x = sF[r * 64 + j] + rb;
+#endif
                 }
                 vals[e] = x;
                 mx = max(mx, x);
@@ -1203,7 +1279,11 @@ kernel void ink_mpp_relpos_gqa_pf2(
                 const int j = lane4 * 16 + e;
                 const float p = (vals[e] > -1e29f) ? exp(vals[e] - mn) : 0.0f;
                 ps += p;
+#ifdef INK_KV8
+                sP[r * 64 + j] = half(p * sVs[j]);
+#else
                 sP[r * 64 + j] = half(p);
+#endif
             }
             ps += simd_shuffle_xor(ps, ushort(1));
             ps += simd_shuffle_xor(ps, ushort(2));
@@ -1226,12 +1306,14 @@ kernel void ink_mpp_relpos_gqa_pf2(
         }
 
         // 5. Stage V[64, 128] (in registers) into sKV, the next K into registers, and accumulate O += P @ V
-        for (int p = 0; p < 8; ++p) {
-            const uint idx = uint(p * 128) + tid;
-            *((threadgroup uint4*)(sKV + (idx >> 4) * 128u + ((idx & 15u) << 3))) = vreg[p];
-        }
+        pf_stage(sKV, vreg, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + 64 < k_max) pf_load_tile(k_cache, slot_kv_base, kh, k0 + 64, k_max, A.is_swa != 0, tid, kreg);
+        if (k0 + 64 < k_max) {
+            pf_load_tile(k_cache, INK_KSC, slot_kv_base, kh, k0 + 64, k_max, A.is_swa != 0, tid, kreg);
+#ifdef INK_KV8
+            pf_load_scales(k_sc, v_sc, slot_kv_base, kh, k0 + 64, k_max, A.is_swa != 0, tid, ksr, vsr);
+#endif
+        }
         opPV.run(tP, tKV, accO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
