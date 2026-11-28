@@ -115,14 +115,17 @@ struct InkMetalRunner {
     static constexpr int kSplitkMaxParts = 128;
     int splitk_mode = -1;  // -1 unset, 0 auto, N fixed
 
-    int splitk_parts(int keys, bool swa) {
+    int splitk_parts(int keys, bool swa, int rows = 8) {
         if (splitk_mode == -1) {
             const char* ev = std::getenv("INK_METAL_SPLITK_PARTS");
             // unset or empty: 8 (28/11: an empty value read as 1 slice took a 128K decode step from 37 to 164 ms)
             splitk_mode = (!ev || !ev[0]) ? 8
                         : (std::string(ev) == "auto" ? 0 : std::max(1, std::min(kSplitkMaxParts, std::atoi(ev))));
         }
-        if (swa) return 8;
+        // 0ics INK_METAL_SPLITK_SWA_PARTS=N: the window layers' slices (unset: 8; tuned, 1-2 rows: 16, 71.7 -> 73.1 t/s
+        // at one slot, while 5 slots lose with 16)
+        static const int swa_parts = [] { const char* e = std::getenv("INK_METAL_SPLITK_SWA_PARTS"); return e ? std::max(1, std::min(kSplitkMaxParts, std::atoi(e))) : 0; }();
+        if (swa) return swa_parts > 0 ? swa_parts : ((tuned && rows <= 2) ? 16 : 8);
         if (splitk_mode > 0) return splitk_mode;
         // a slice of at least 1,024 keys, at least 8 slices
         return std::max(8, std::min(kSplitkMaxParts, keys / 1024));
@@ -163,7 +166,7 @@ struct InkMetalRunner {
     mtl::Pipeline p_mpp_moe_plan, p_mpp_moe_gather;
     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=16, 1=32, 2=64, 3=128]
     mtl::Pipeline p_mpp_moe_gu_dir[3][4], p_mpp_moe_dn_dir[3][4];
-    mtl::Pipeline p_mpp_moe_combine, p_mpp_prep_qr, p_mpp_relpos_gqa_pf;
+    mtl::Pipeline p_mpp_moe_combine, p_mpp_prep_qr, p_mpp_relpos_gqa_pf, p_mpp_relpos_gqa_pf2;
 
     // Pipelines
     mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm, p_lin_bf16_mv4m;
@@ -347,9 +350,14 @@ struct InkMetalRunner {
         // 400 times, with and without barriers
         const char* ek = std::getenv("INK_METAL_STEPPROF_KERNEL");
         const std::string kname = ek ? ek : "ink_rms_norm";
-        const int kreps = ek ? 40 : 400;
+        const char* er = std::getenv("INK_METAL_STEPPROF_KERNEL_REPS");
+        const int kreps = er ? std::max(1, std::atoi(er)) : (ek ? 40 : 400);
+        // INK_METAL_STEPPROF_KERNEL_NTH=k: the k-th dispatch of that kernel in the step (1 unset)
+        const char* en = std::getenv("INK_METAL_STEPPROF_KERNEL_NTH");
+        int nth = en ? std::max(1, std::atoi(en)) : 1;
         for (size_t i = 0; i < n; ++i) {
             if (!ds[i].p || ds[i].p->name.rfind(kname, 0) != 0) continue;
+            if (--nth > 0) continue;
             std::vector<mtl::Dispatch> rep(kreps, ds[i]);
             for (auto& d : rep) d.barrier = true;
             const double tb = [&] { std::vector<double> v; for (int k = 0; k < 7; ++k) v.push_back(1000.0 * cx->run_graph(rep)); std::sort(v.begin(), v.end()); return v[3]; }();
@@ -834,6 +842,7 @@ struct InkMetalRunner {
             p_mpp_moe_combine    = cx->pipeline(lib_mpp, "ink_mpp_moe_combine");
             p_mpp_prep_qr        = cx->pipeline(lib_mpp, "ink_mpp_prep_qr");
             p_mpp_relpos_gqa_pf  = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf");
+            p_mpp_relpos_gqa_pf2 = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf2");
 
             const size_t mb_pad = (MB + 31ul) & ~31ul;
             const size_t max_tot_rows = MB * (size_t)c.top_k + (size_t)c.n_experts * 128ul;
@@ -1694,7 +1703,9 @@ struct InkMetalRunner {
                         ma.kv_stride = visit_kv_stride[visit];
                         ma.scale = sc;
                         mtl::Dispatch da;
-                        da.p = &p_mpp_relpos_gqa_pf;
+                        // 0ics tuned: loads ahead and the far tiles' bias once a row (INK_METAL_PF2=0: the original)
+                        static const bool pf2 = [] { const char* e = std::getenv("INK_METAL_PF2"); return !(e && e[0] == '0'); }();
+                        da.p = (tuned && pf2) ? &p_mpp_relpos_gqa_pf2 : &p_mpp_relpos_gqa_pf;
                         da.grid[0] = (uint32_t)(M_pad / 32); da.grid[1] = 24; da.tg[0] = 128;
                         da.args = {mtl::Arg::B(b_mpp_qh), mtl::Arg::B(b_mpp_rh),
                                    mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
@@ -1757,7 +1768,7 @@ struct InkMetalRunner {
                                 aa.sel_k = sparse_blocks;
                                 aa.tail = kSparseTail;
                             }
-                            const int parts = splitk_parts(sparse_here ? std::min(max_p, sparse_keys) : max_p, is_swa);
+                            const int parts = splitk_parts(sparse_here ? std::min(max_p, sparse_keys) : max_p, is_swa, M);
                             aa.pad = parts;
                             mtl::Dispatch d1;
                             d1.p = &p_relpos_gqa_splitk;
@@ -2044,7 +2055,7 @@ struct InkMetalRunner {
                     }
                 }
             } else {
-                if (M == 1) {
+                if (M == 1 && !tuned) {
                     mtl::Dispatch d;
                     d.p = &p_router_topk8_plan_m1; d.grid[0] = 1; d.tg[0] = 128;
                     d.args = {mtl::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
@@ -2054,7 +2065,7 @@ struct InkMetalRunner {
                     ds.push_back(std::move(d));
                 } else if (tuned && M <= 8) {
                     mtl::Dispatch d;
-                    d.p = &p_router_topk8_plan_m8; d.grid[0] = 1; d.tg[0] = 128;
+                    d.p = &p_router_topk8_plan_m8; d.grid[0] = 1; d.tg[0] = 256;
                     d.args = {mtl::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
                               mtl::Arg::B(b_topk_idx), mtl::Arg::B(b_topk_w),
                               mtl::Arg::B(b_moe_uexp), mtl::Arg::B(b_moe_uoff), mtl::Arg::B(b_moe_ucnt),

@@ -186,8 +186,12 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         if (!backend->forward_batch(batch, logits.data(), nullptr, err)) { fprintf(stderr, "bench warm-up: %s\n", err.c_str()); return 1; }
         fprintf(stderr, "[bench] prefill skipped: decode timing only, from position %d\n", prompt_len);
     }
+    // 0ics INK_BENCH_PREFILL_AT=X: the prompt is read from position X (a multiple of the chunk) over an unwritten cache:
+    // the cost of the chunks at depth X without reading the X tokens before (prompt TIMING only, the tokens are garbage)
+    const char* at_ev = std::getenv("INK_BENCH_PREFILL_AT");
+    const int p_start = at_ev ? std::max(0, std::min(prompt_len - 1, std::atoi(at_ev))) / chunk_run * chunk_run : 0;
     for (int s0 = 0; s0 < (skip_prefill ? 0 : (serial ? P : 1)); ++s0) {
-        for (int p0 = 0; p0 < prompt_len; p0 += chunk_run) {
+        for (int p0 = p_start; p0 < prompt_len; p0 += chunk_run) {
             int len = std::min(chunk_run, prompt_len - p0);
             batch.clear();
             batch.capture_taps = use_dspark;
@@ -207,6 +211,9 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         if (serial) fprintf(stderr, "[bench] slot %d prompt %d in %.1f s\n", s0, prompt_len, now_s() - t_pf0);
     }
     double pf_s = now_s() - t_pf0;
+    if (p_start > 0)
+        fprintf(stderr, "[bench] prompt from position %d: %d tokens a slot in %.2f s (%.0f t/s)\n", p_start,
+                prompt_len - p_start, pf_s, (double)(prompt_len - p_start) * (serial ? P : 1) / std::max(pf_s, 1e-9));
     for (int s = 0; s < P; ++s) {
         const float* lg = logits.data() + static_cast<size_t>(s) * V;
         int32_t best = 0;

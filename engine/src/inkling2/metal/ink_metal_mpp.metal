@@ -1049,3 +1049,213 @@ kernel void ink_mpp_relpos_gqa_pf(
         attn_out[goff] = sF[r * 128 + tid] * inv * g_sig;
     }
 }
+
+// 0ics: a 64 x 128 tile of the K or V cache into 8 uint4 registers a thread (zeros past k_max), the layout the
+// prefill attention stages into threadgroup memory
+static inline void pf_load_tile(device const half* cache, size_t slot_kv_base, int kh, int k0, int k_max, bool is_swa,
+                                uint tid, thread uint4* regs) {
+    for (int p = 0; p < 8; ++p) {
+        const uint idx = uint(p * 128) + tid;
+        const int kpos = k0 + int(idx >> 4);
+        uint4 v = uint4(0u);
+        if (kpos < k_max) {
+            const int kidx = is_swa ? (kpos & 1023) : kpos;
+            v = *((device const uint4*)(cache + ((slot_kv_base + kidx) * 8 + kh) * 128 + ((idx & 15u) << 3)));
+        }
+        regs[p] = v;
+    }
+}
+
+// 0ics (INK_METAL_TUNED=1): ink_mpp_relpos_gqa_pf with (1) the next tile's K and this tile's V loaded into registers
+// while the matmuls and the softmax run (the original waits for every load), and (2) far tiles (every key at least
+// rel_extent behind every query, no mask): the bias is r . rel_proj[rel_extent] for all of them, computed once a row
+// with the same expression. The same arithmetic, the same order: the result is the original's bit for bit.
+// grid (M_pad / 32, 24, 1), 128 threads
+kernel void ink_mpp_relpos_gqa_pf2(
+    device half* q_h                [[buffer(0)]],  // [24, M_pad, 128] pre-scaled
+    device const half* r_h          [[buffer(1)]],  // [24, M_pad, 16]
+    device const half* rel_proj_t   [[buffer(2)]],  // [1025, 16] transposed half (L1-hot!)
+    device const float* sinks_buf   [[buffer(3)]],  // [M, 24]
+    device const float* gate_buf    [[buffer(4)]],  // [M, 24, 128]
+    device const half* k_cache      [[buffer(5)]],  // [max_slots, kv_stride, 8, 128]
+    device const half* v_cache      [[buffer(6)]],  // [max_slots, kv_stride, 8, 128]
+    device float* attn_out          [[buffer(7)]],  // [M, 24, 128]
+    constant InkMppAttnArgs& A      [[buffer(8)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    threadgroup half sKV[64 * 128];   // 16 KB: holds K[64,128], then sS[32,64] (8KB float), then V[64,128], then sO[32,128] (16KB float)
+    threadgroup half sP[32 * 64];     // 4 KB
+    threadgroup half sR[32 * 16];     // 1 KB
+    threadgroup float sm[32], sl[32], sc[32];
+    threadgroup float* sF = reinterpret_cast<threadgroup float*>(sKV);
+
+    const int q0 = int(tgp.x) * 32;
+    const int h = int(tgp.y);
+    const int kh = h / 3;
+    const int qpos0 = A.pos0 + q0;
+    const int q_valid = min(32, A.M - q0);
+    if (q_valid <= 0) return;
+
+    if (tid < 32u) {
+        sm[tid] = -INFINITY;
+        sl[tid] = 0.0f;
+        sc[tid] = 0.0f;
+    }
+    // Load R[32, 16] into sR (128 threads x 4 halfs = 512 halfs)
+    {
+        const int r = int(tid >> 2), c4 = int((tid & 3u) * 4u);
+        *((threadgroup half4*)(sR + r * 16 + c4)) =
+            *((device const half4*)(r_h + ((size_t)h * A.M_pad + q0 + r) * 16 + c4));
+    }
+
+    device half* qbase = q_h + ((size_t)h * A.M_pad + q0) * 128;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tQ(qbase, dextents<int32_t, 2>(128, 32));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tKV(sKV, dextents<int32_t, 2>(128, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(sP, dextents<int32_t, 2>(64, 32));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sF, dextents<int32_t, 2>(64, 32));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(sF, dextents<int32_t, 2>(128, 32));
+
+    constexpr auto dQK = matmul2d_descriptor(32, 64, 128, false, true, false);
+    constexpr auto dPV = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dQK, execution_simdgroups<4>> opQK;
+    matmul2d<dPV, execution_simdgroups<4>> opPV;
+
+    auto accO = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
+    for (uint16_t i = 0; i < accO.get_capacity(); ++i)
+        if (accO.is_valid_element(i)) accO[i] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float sFar[32];
+    if (tid < 32u) {
+        const int r = int(tid);
+        const float4 rf0 = float4(*((threadgroup half4*)(sR + r * 16 + 0))), rf1 = float4(*((threadgroup half4*)(sR + r * 16 + 4)));
+        const float4 rf2 = float4(*((threadgroup half4*)(sR + r * 16 + 8))), rf3 = float4(*((threadgroup half4*)(sR + r * 16 + 12)));
+        device const half4* rp = (device const half4*)(rel_proj_t + (size_t)A.rel_extent * 16);
+        sFar[r] = dot(rf0, float4(rp[0])) + dot(rf1, float4(rp[1])) + dot(rf2, float4(rp[2])) + dot(rf3, float4(rp[3]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int k_min = A.is_swa ? max(0, qpos0 - A.swa_win + 1) : 0;
+    const int k_max = qpos0 + q_valid;  // exclusive
+    const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
+    uint4 kreg[8], vreg[8];
+    pf_load_tile(k_cache, slot_kv_base, kh, k_min, k_max, A.is_swa != 0, tid, kreg);
+
+    for (int k0 = k_min; k0 < k_max; k0 += 64) {
+        // 1. Stage K[64, 128] (already in registers) into sKV
+        for (int p = 0; p < 8; ++p) {
+            const uint idx = uint(p * 128) + tid;
+            *((threadgroup uint4*)(sKV + (idx >> 4) * 128u + ((idx & 15u) << 3))) = kreg[p];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. S[32, 64] = Q[32, 128] @ K[64, 128]^T in cooperative tensor registers!
+        auto accS = opQK.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
+        opQK.run(tQ, tKV, accS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        accS.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pf_load_tile(v_cache, slot_kv_base, kh, k0, k_max, A.is_swa != 0, tid, vreg);   // in flight during the softmax
+        const bool far = !A.is_swa && (k0 + 63) <= (qpos0 - A.rel_extent);
+
+        // 3. Add RelPos bias + Causal/SWA mask + Deferred-Sink Online Softmax -> sP[32, 64]
+        // 128 threads = 32 query rows x 4 threads/row (each thread handles 16 keys!)
+        {
+            const int r = int(tid >> 2);
+            const int lane4 = int(tid & 3u);
+            const int qpos = qpos0 + r;
+            const bool r_ok = (r < q_valid);
+            const half4 r0 = *((threadgroup half4*)(sR + r * 16 + 0));
+            const half4 r1 = *((threadgroup half4*)(sR + r * 16 + 4));
+            const half4 r2 = *((threadgroup half4*)(sR + r * 16 + 8));
+            const half4 r3 = *((threadgroup half4*)(sR + r * 16 + 12));
+            const float4 rf0 = float4(r0), rf1 = float4(r1), rf2 = float4(r2), rf3 = float4(r3);
+
+            float vals[16];
+            float mx = -INFINITY;
+            const float rbf = sFar[r];
+            for (int e = 0; e < 16 && far; ++e) {
+                const float x = r_ok ? (sF[r * 64 + lane4 * 16 + e] + rbf) : -INFINITY;
+                vals[e] = x;
+                mx = max(mx, x);
+            }
+            for (int e = 0; e < 16 && !far; ++e) {
+                const int j = lane4 * 16 + e;
+                const int kpos = k0 + j;
+                float x = -INFINITY;
+                if (r_ok && kpos <= qpos && (!A.is_swa || (qpos - kpos) < A.swa_win)) {
+                    const int dist = min(qpos - kpos, A.rel_extent);
+                    device const half4* rp = (device const half4*)(rel_proj_t + (size_t)dist * 16);
+                    const float rb = dot(rf0, float4(rp[0])) + dot(rf1, float4(rp[1]))
+                                   + dot(rf2, float4(rp[2])) + dot(rf3, float4(rp[3]));
+                    x = sF[r * 64 + j] + rb;
+                }
+                vals[e] = x;
+                mx = max(mx, x);
+            }
+            mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+            mx = max(mx, simd_shuffle_xor(mx, ushort(2)));
+
+            const float m_old = sm[r];
+            const float mn = max(m_old, mx);
+            const float corr = (m_old == -INFINITY) ? 0.0f : exp(m_old - mn);
+            float ps = 0.0f;
+            for (int e = 0; e < 16; ++e) {
+                const int j = lane4 * 16 + e;
+                const float p = (vals[e] > -1e29f) ? exp(vals[e] - mn) : 0.0f;
+                ps += p;
+                sP[r * 64 + j] = half(p);
+            }
+            ps += simd_shuffle_xor(ps, ushort(1));
+            ps += simd_shuffle_xor(ps, ushort(2));
+            if (lane4 == 0) {
+                sm[r] = mn;
+                sl[r] = sl[r] * corr + ps;
+                sc[r] = corr;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Rescale accO if not first block
+        if (k0 > k_min) {
+            for (uint16_t i = 0; i < accO.get_capacity(); ++i) {
+                if (accO.is_valid_element(i)) {
+                    const int row = accO.get_multidimensional_index(i)[1];
+                    accO[i] *= sc[row];
+                }
+            }
+        }
+
+        // 5. Stage V[64, 128] (in registers) into sKV, the next K into registers, and accumulate O += P @ V
+        for (int p = 0; p < 8; ++p) {
+            const uint idx = uint(p * 128) + tid;
+            *((threadgroup uint4*)(sKV + (idx >> 4) * 128u + ((idx & 15u) << 3))) = vreg[p];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + 64 < k_max) pf_load_tile(k_cache, slot_kv_base, kh, k0 + 64, k_max, A.is_swa != 0, tid, kreg);
+        opPV.run(tP, tKV, accO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 6. Final deferred-sink normalization + fused sigmoid(gate) -> attn_out[q0+r, h, 0..127]
+    if (int(tid) < q_valid) {
+        const float sk = sinks_buf[(size_t)(q0 + int(tid)) * 24 + h];
+        const float m_k = sm[tid];
+        if (m_k == -INFINITY) {
+            sc[tid] = 0.0f;
+        } else {
+            const float m_fin = max(m_k, sk);
+            const float so = exp(m_k - m_fin);
+            sc[tid] = so / (sl[tid] * so + exp(sk - m_fin));
+        }
+    }
+    accO.store(tO);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int r = 0; r < q_valid; ++r) {
+        const float inv = sc[r];
+        const size_t goff = ((size_t)(q0 + r) * 24 + h) * 128 + tid;
+        const float g = gate_buf[goff];
+        const float g_sig = 1.0f / (1.0f + exp(-g));
+        attn_out[goff] = sF[r * 128 + tid] * inv * g_sig;
+    }
+}

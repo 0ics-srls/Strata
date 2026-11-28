@@ -1674,7 +1674,8 @@ kernel void ink_router_topk8_plan_m1(
 }
 
 // 0ics (INK_METAL_TUNED=1): ink_router_topk8 and ink_moe_plan in one threadgroup for M = 2..8 (one barrier group
-// less a visit). Thread m < M takes row m's top 8 (the same serial scan as ink_router_topk8), then thread e plans
+// less a visit), 256 threads. Simdgroup m < M takes row m's top 8: a lane holds experts lane + 32 j, 8 rounds of
+// simd_max (the lowest expert on a tie, as the serial scan of ink_router_topk8), no barrier; then thread e < 128 plans
 // expert e over the M * 8 pairs as ink_moe_plan does (pairs in row order, tiles of 32).
 kernel void ink_router_topk8_plan_m8(
     device const float* r_logits [[buffer(0)]],
@@ -1692,38 +1693,39 @@ kernel void ink_router_topk8_plan_m8(
     uint tid  [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sh_prob[8][128];
-    threadgroup float sh_score[8][128];
     threadgroup int sh_sel[64];
     threadgroup int sg_u[4], sg_p[4], sg_t[4];
-    const float bias = r_bias[tid];
-    for (int m = 0; m < M; ++m) {
-        const float p = 1.0f / (1.0f + exp(-r_logits[(size_t)m * 128 + tid]));
-        const float sc = p + bias;
-        sh_prob[m][tid] = isfinite(p) ? p : 0.0f;
-        sh_score[m][tid] = isfinite(sc) ? sc : -1e29f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (int(tid) < M) {
-        const int m = int(tid);
+    if (int(sg) < M) {
+        const int m = int(sg);
+        float sc[4], pr[4];
+        for (int j = 0; j < 4; ++j) {
+            const int e = int(lane) + 32 * j;
+            const float p = 1.0f / (1.0f + exp(-r_logits[(size_t)m * 128 + e]));
+            const float s = p + r_bias[e];
+            pr[j] = isfinite(p) ? p : 0.0f;
+            sc[j] = isfinite(s) ? s : -1e29f;
+        }
         int sel[8];
         float pw[8];
         float sum = 0.0f;
         for (int k = 0; k < 8; ++k) {
-            int bi = -1;
-            float bs = -1e30f;
-            for (int e = 0; e < 128; ++e) {
-                const float s = sh_score[m][e];
-                if (s > bs) { bs = s; bi = e; }
-            }
-            if (bi < 0) bi = k;
-            sel[k] = bi;
-            pw[k] = sh_prob[m][bi];
-            sum += pw[k];
-            sh_score[m][bi] = -1e30f;
+            float bv = -1e30f;
+            int bi = 1 << 30;
+            for (int j = 0; j < 4; ++j)
+                if (sc[j] > bv) { bv = sc[j]; bi = int(lane) + 32 * j; }
+            const float mxv = simd_max(bv);
+            int pick = simd_min((bv == mxv && bv > -1e30f) ? bi : (1 << 30));
+            if (pick >= 128) pick = k;   // nothing above -1e30 left (the serial scan's bi < 0)
+            const int pj = pick >> 5;
+            const float mp = simd_shuffle(pr[pj], ushort(pick & 31));
+            if (int(lane) == (pick & 31)) sc[pj] = -1e30f;
+            sel[k] = pick;
+            pw[k] = mp;
+            sum += mp;
         }
         const float inv = route_scale / (sum + 1e-20f);
-        for (int k = 0; k < 8; ++k) {
+        if (lane < 8) {
+            const int k = int(lane);
             topk_idx[(size_t)m * 8 + k] = sel[k];
             topk_w[(size_t)m * 8 + k] = pw[k] * inv;
             sh_sel[m * 8 + k] = sel[k];
@@ -1738,8 +1740,9 @@ kernel void ink_router_topk8_plan_m8(
     const int ex_u = simd_prefix_exclusive_sum(has);
     const int ex_p = simd_prefix_exclusive_sum(c);
     const int ex_t = simd_prefix_exclusive_sum(nt);
-    if (lane == 31) { sg_u[sg] = ex_u + has; sg_p[sg] = ex_p + c; sg_t[sg] = ex_t + nt; }
+    if (lane == 31 && sg < 4) { sg_u[sg] = ex_u + has; sg_p[sg] = ex_p + c; sg_t[sg] = ex_t + nt; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e >= 128) return;   // the second half of the threadgroup only took rows 4..7 of the top 8
     int base_u = 0, base_p = 0, base_t = 0;
     for (uint w = 0; w < sg; ++w) { base_u += sg_u[w]; base_p += sg_p[w]; base_t += sg_t[w]; }
     const int pos_u = base_u + ex_u, pos_p = base_p + ex_p, pos_t = base_t + ex_t;
