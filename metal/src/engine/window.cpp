@@ -419,13 +419,27 @@ private:
     std::vector<std::pair<float, int32_t>> lp_top_;
     void logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head);
     // STRATA_METAL_PROFILE=1: where a window's time goes, per window size (printed when the window goes away)
-    struct Prof { int64_t n = 0; double pre = 0, rg = 0, gpu = 0, fin = 0, all = 0; };
+    // 0ics: enc / wait = run_graph's encoding and commit-to-wait-end walls (Context::last_encode_s / last_wait_s)
+    struct Prof { int64_t n = 0; double pre = 0, rg = 0, gpu = 0, fin = 0, all = 0, enc = 0, wait = 0; };
     std::map<int, Prof> prof_;
     Prof cprof_, dprof_;   // commit (folds), the draft rounds
     double tp_pre_ = 0, tp_rg_ = 0;
 public:
     ~Window();
-    void prof_add(bool draft, double ms) { Prof& x = draft ? dprof_ : cprof_; ++x.n; x.all += ms; }
+    // 0ics: a draft round or a commit; its last graph's encode / wait / GPU (a draft round is one graph, a fold too)
+    void prof_add(bool draft, double ms) {
+        Prof& x = draft ? dprof_ : cprof_;
+        ++x.n;
+        x.all += ms;
+        if (cx_->last_graph_id != prof_graph_seen_) {
+            prof_graph_seen_ = cx_->last_graph_id;
+            x.enc += 1000.0 * cx_->last_encode_s;
+            x.wait += 1000.0 * cx_->last_wait_s;
+            x.gpu += 1000.0 * cx_->last_gpu_s;
+        }
+    }
+    uint64_t prof_graph_seen_ = 0;
+    void profile_report(FILE* f) const;   // 0ics: the profile lines (STRATA_METAL_PROFILE)
 private:
     // the Q8_0 copies of the hyper-connection matrices (the default; STRATA_HC_Q8=0: the BF16 originals)
     // Gyro (agentionai's Hadamard-folded trellis experts, native_experts.txt v5 + hadamard.txt): the gate/up input is
@@ -1744,14 +1758,12 @@ void Window::kprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     for (const auto& [m, c] : rows) std::fprintf(stderr, "strata metal kprof: %8.3f ms %5.1f%%  %s\n", m, 100.0 * m / sum, c.c_str());
 }
 
-Window::~Window() {
-    if (logpos_) std::fclose(logpos_);
-    if (std::getenv("STRATA_METAL_PROFILE") == nullptr) return;
-    auto line = [](const char* what, const Prof& x) {
+void Window::profile_report(FILE* f) const {
+    auto line = [f](const char* what, const Prof& x) {
         if (x.n == 0) return;
-        std::fprintf(stderr, "strata metal profile: %-10s %6lld x  %.3f ms: host before %.3f, run_graph %.3f (GPU %.3f, so "
-                             "encode/submit/wait %.3f), patch+finish %.3f\n", what, (long long) x.n, x.all / x.n, x.pre / x.n,
-                     x.rg / x.n, x.gpu / x.n, (x.rg - x.gpu) / x.n, x.fin / x.n);
+        std::fprintf(f, "strata metal profile: %-10s %6lld x  %.3f ms: host before %.3f, run_graph %.3f (GPU %.3f, encode %.3f, "
+                        "wait past the GPU %.3f), patch+finish %.3f\n", what, (long long) x.n, x.all / x.n, x.pre / x.n,
+                x.rg / x.n, x.gpu / x.n, x.enc / x.n, (x.wait - x.gpu) / x.n, x.fin / x.n);
     };
     for (const auto& [k, x] : prof_) {
         const std::string w = "window T" + std::to_string(k / 2) + (k % 2 ? "" : " nohead");
@@ -1759,6 +1771,13 @@ Window::~Window() {
     }
     line("commit", cprof_);
     line("draft", dprof_);
+    std::fflush(f);
+}
+
+Window::~Window() {
+    if (logpos_) std::fclose(logpos_);
+    if (std::getenv("STRATA_METAL_PROFILE") == nullptr) return;
+    profile_report(stderr);
 }
 
 bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0) {
@@ -1771,6 +1790,13 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
         const double t1 = now_ms();
         ++x.n; x.pre += tp_pre_ - t0; x.rg += tp_rg_; x.gpu += last_gpu_ms_; x.fin += t1 - tp_pre_ - tp_rg_;
         x.all += t1 - t0;
+        x.enc += 1000.0 * cx_->last_encode_s;
+        x.wait += 1000.0 * cx_->last_wait_s;
+        prof_graph_seen_ = cx_->last_graph_id;
+        // 0ics: STRATA_METAL_PROFILE=N (N > 1): the lines every N windows too, not only when the engine ends
+        static const int every = [] { const char* e = std::getenv("STRATA_METAL_PROFILE"); return e ? std::atoi(e) : 0; }();
+        static int64_t seen = 0;
+        if (every > 1 && ++seen % every == 0) profile_report(stderr);
     }
     logpos(Tn, tokens, pos0, head);
     if (Tn == 1 || partial_) hp_ = 1 - hp_;   // the window committed its first row (or all of them) in the step

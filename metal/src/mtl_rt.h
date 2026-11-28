@@ -125,6 +125,10 @@ public:
     // A dependency graph in ONE concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
     // the dispatches between two barriers may overlap.  Returns the GPU time in seconds.
     double run_graph(const std::vector<Dispatch>& ds);
+    // 0ics: the last run_graph's wall seconds encoding (command buffer to endEncoding) and waiting (commit to the end
+    // of the wait); the window's profile (STRATA_METAL_PROFILE) adds them up
+    double last_encode_s = 0.0, last_wait_s = 0.0, last_gpu_s = 0.0;
+    uint64_t last_graph_id = 0;   // counts the run_graph calls: a profile adds a graph once
     // 0ics: run_graph without the wait - commits and returns a token (the command buffer); wait_graph(token) waits for
     // it and returns its GPU seconds.  The command buffers of the queue run in commit order (each sees the writes of
     // the ones before), so the host can encode the next one while the GPU runs this one.

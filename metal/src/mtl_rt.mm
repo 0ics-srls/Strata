@@ -1095,9 +1095,12 @@ double Context::run_graph(const std::vector<Dispatch>& ds) {
             encode(enc, ds[i]);
         }
         [enc endEncoding];
+        const auto te = std::chrono::steady_clock::now();
+        last_encode_s = std::chrono::duration<double>(te - tw0).count();
         const double tc = CFAbsoluteTimeGetCurrent();
         [cb commit];
         [cb waitUntilCompleted];
+        last_wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
@@ -1118,7 +1121,9 @@ double Context::run_graph(const std::vector<Dispatch>& ds) {
             mrs_last.store(g_0ics_mtl_rs_commits.load());
             end_last.store(kw_now_ns());
         }
-        return cb.GPUEndTime - cb.GPUStartTime;
+        last_gpu_s = cb.GPUEndTime - cb.GPUStartTime;
+        ++last_graph_id;
+        return last_gpu_s;
     }
 }
 
