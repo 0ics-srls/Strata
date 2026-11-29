@@ -18,7 +18,7 @@
 #include <vector>
 
 namespace {
-constexpr int BUDGET = 2051;
+constexpr int BUDGET = 2051, IH = 4, ID = 128;
 struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; uint32_t row0; };
 
 uint64_t g_s = 88172645463325252ull;
@@ -82,6 +82,7 @@ int main(int argc, char** argv) {
     mtl::Context cx;
     const int lib = cx.compile({"qsa.metal", "qsa2.metal", "qsa_sel.metal"}, "#define NO_GGML_COMMON 1\n");
     mtl::Pipeline p1 = cx.pipeline(lib, "qsa_topk"), p2 = cx.pipeline(lib, "qsa_topk2"), p3 = cx.pipeline(lib, "qsa_topk3");
+    mtl::Pipeline ps1 = cx.pipeline(lib, "qsa_score"), ps2 = cx.pipeline(lib, "qsa_score_rows");
     const uint32_t MAXC = 524288, stride = MAXC / 4 + 2;
     if (!bench) {
         int fail = 0, rows_checked = 0;
@@ -111,8 +112,55 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        std::printf("qsa_sel_parity: %d rows, %s\n", rows_checked, fail ? "FAIL" : "PASS");
-        return fail;
+        // qsa_score_rows against qsa_score, bitwise, windows of 1..8 rows at contexts that cross block boundaries
+        int score_fail = 0, score_rows = 0;
+        for (uint32_t pos0 : {2049u, 9000u, 40001u, 200003u}) {
+            for (uint32_t nt : {1u, 3u, 4u, 5u, 8u}) {
+                const uint32_t nblk = (pos0 + nt) / 4 + 1;
+                mtl::Buffer qidx = cx.alloc((size_t) nt * IH * ID * 4), pooled = cx.alloc((size_t) nblk * ID * 4), dead = cx.alloc(ID * 4),
+                            s1 = cx.alloc((size_t) nt * stride * 4), s2 = cx.alloc((size_t) nt * stride * 4);
+                for (size_t i = 0; i < (size_t) nt * IH * ID; ++i) qidx.as<float>()[i] = (float) (uni() - 0.5);
+                for (size_t i = 0; i < (size_t) nblk * ID; ++i) pooled.as<float>()[i] = (float) (uni() - 0.4);
+                for (size_t i = 0; i < (size_t) ID; ++i) dead.as<float>()[i] = (float) (uni() - 0.4);
+                QsaArgs a{pos0, 0, MAXC, nt, 1e-6f, 0};
+                std::vector<mtl::Dispatch> ds(2);
+                ds[0].p = &ps1; ds[0].args = {mtl::Arg::B(qidx), mtl::Arg::B(pooled), mtl::Arg::B(dead), mtl::Arg::B(s1), mtl::Arg::V(a)};
+                ds[0].grid[0] = (pos0 + nt) / 4 / 8 + 1; ds[0].grid[1] = nt; ds[0].tg[0] = 256;
+                ds[1].p = &ps2; ds[1].args = {mtl::Arg::B(qidx), mtl::Arg::B(pooled), mtl::Arg::B(dead), mtl::Arg::B(s2), mtl::Arg::V(a)};
+                ds[1].grid[0] = (pos0 + nt) / 4 / 8 + 1; ds[1].tg[0] = 256;
+                cx.run_graph(ds);
+                for (uint32_t t = 0; t < nt; ++t) {
+                    const uint32_t nb = (pos0 + t + 1) / 4 + 1;
+                    ++score_rows;
+                    if (std::memcmp(s1.as<float>() + (size_t) t * stride, s2.as<float>() + (size_t) t * stride, 4 * (size_t) nb) != 0) {
+                        std::printf("FAIL score context %u rows %u row %u: qsa_score_rows differs from qsa_score\n", pos0, nt, t);
+                        score_fail = 1;
+                    }
+                }
+            }
+        }
+        std::printf("qsa_sel_parity: %d rows of selection, %d rows of scores, %s\n", rows_checked, score_rows,
+                    fail || score_fail ? "FAIL" : "PASS");
+        return fail || score_fail;
+    }
+    {   // the scores of a window of 4 rows at context P: qsa_score against qsa_score_rows
+        const uint32_t nt = 4, nblk = (P + nt) / 4 + 1;
+        mtl::Buffer qidx = cx.alloc((size_t) nt * IH * ID * 4), pooled = cx.alloc((size_t) nblk * ID * 4), dead = cx.alloc(ID * 4),
+                    s1 = cx.alloc((size_t) nt * stride * 4);
+        for (size_t i = 0; i < (size_t) nblk * ID; ++i) pooled.as<float>()[i] = (float) (uni() - 0.4);
+        QsaArgs a{P, 0, MAXC, nt, 1e-6f, 0};
+        for (mtl::Pipeline* p : {&ps1, &ps2}) {
+            std::vector<double> ms;
+            for (int rep = 0; rep < 9; ++rep) {
+                std::vector<mtl::Dispatch> ds(12);   // the 12 QSA layers of a window
+                for (auto& d : ds) {
+                    d.p = p; d.args = {mtl::Arg::B(qidx), mtl::Arg::B(pooled), mtl::Arg::B(dead), mtl::Arg::B(s1), mtl::Arg::V(a)};
+                    d.grid[0] = (P + nt) / 4 / 8 + 1; d.grid[1] = p == &ps1 ? nt : 1; d.tg[0] = 256;
+                }
+                ms.push_back(cx.run_graph(ds) * 1e3);
+            }
+            std::printf("context %u, %u rows, 12 layers: %s %.3f ms GPU\n", P, nt, p == &ps1 ? "qsa_score" : "qsa_score_rows", median(ms));
+        }
     }
     for (uint32_t nt : {8192u, 4u}) {
         mtl::Buffer sc = cx.alloc((size_t) nt * stride * 4), ids = cx.alloc((size_t) nt * BUDGET * 4);

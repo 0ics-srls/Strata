@@ -165,3 +165,35 @@ kernel void qsa_topk3(device const float* scores [[buffer(0)]], device int* ids 
     }
     qsa_select(sc, out, n_kv, n_bid, nb, QsaAll{}, hist, sgs, sgs2, sel, tid, sg, lane);
 }
+
+// qsa_score_rows: qsa_score for all the window's rows in one threadgroup a block group - the block's pooled key read
+// once for every row instead of once a row (grid (blocks / 8, 1), 256 threads); each row's score is qsa_score's
+// arithmetic in qsa_score's order, so the scores are the same bits.  STRATA_METAL_QSA_SEL=3.
+kernel void qsa_score_rows(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+                           device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
+                           constant QsaArgs& a [[buffer(4)]],
+                           uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+    const uint b = tg.x * 8 + sg;
+    const uint n_last = (a.pos0 + a.n_tok) >> 2;   // the last row's n_bid
+    if (b > n_last) return;
+    float kp[4] = {0.0f, 0.0f, 0.0f, 0.0f}, kd[4];
+    if (b < n_last)
+        for (int i = 0; i < 4; ++i) kp[i] = pooled[b * ID + lane + 32 * i];
+    for (int i = 0; i < 4; ++i) kd[i] = dead[lane + 32 * i];
+    for (uint t = 0; t < a.n_tok; ++t) {
+        const uint n_kv = a.pos0 + t + 1, n_bid = n_kv >> 2;
+        if (b > n_bid) continue;
+        const int tr = int(t) + int(a.row0);
+        const bool dd = b == n_bid;
+        float s = 0.0f;
+        for (int h = 0; h < IH; ++h) {
+            float d = 0.0f;
+            for (int i = 0; i < 4; ++i) d = fma(qidx[(tr * IH + h) * ID + lane + 32 * i], dd ? kd[i] : kp[i], d);
+            d = simd_sum(d);
+            s += max(d, 0.0f);
+        }
+        if (dd && (n_kv & 3) != 0) s += 1e9f;
+        if (lane == 0) scores[uint(tr) * (a.max_cells / 4 + 2) + b] = s;
+    }
+}

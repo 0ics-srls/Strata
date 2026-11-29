@@ -1334,11 +1334,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
             push(ds, d);
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0 + 4 * g});
             mtl::Dispatch s;
-            s.p = P(lqsa_, "qsa_score", {}, "qsa_score");
+            // 0ics: STRATA_METAL_QSA_SEL=3 - all the rows in one threadgroup a block group, the pooled key read once
+            s.p = qsa_sel3() ? P(lqsa_, "qsa_score_rows", {}, "qsa_score_rows") : P(lqsa_, "qsa_score", {}, "qsa_score");
             s.args = {mtl::Arg::B(qidx_), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(scores_),
                       mtl::Arg::V(a)};
             s.grid[0] = (uint32_t) (((pos0 + nt) / 4 + 1 + 7) / 8);
-            s.grid[1] = nt;
+            s.grid[1] = qsa_sel3() ? 1 : nt;
             s.tg[0] = 256;
             const bool sel = !(fuse_ && pos0 + nt <= 2051);
             if (sel) {
