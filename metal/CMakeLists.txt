@@ -40,6 +40,7 @@ target_link_libraries(mtl_rt PUBLIC "-framework Metal" "-framework Foundation")
 
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp)
+list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/expert_requant_test.cpp)   # 0ics: needs ggml, below
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
   add_executable(${t} ${src})
@@ -123,6 +124,9 @@ target_link_libraries(strata_metal_kernels PUBLIC strata_metal_host mtl_rt)
 
 add_executable(strata ${S}/program/generate.cpp)
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host)   # 0ics: Apple ld resolves the archive cycle itself (it ignored the repeat with a warning)
+# 0ics: the experts rewritten at load (STRATA_METAL_EXPERT_FMT) and its test, which needs ggml's quantizers
+add_executable(expert_requant_test tests/expert_requant_test.cpp src/engine/expert_requant.cpp)
+target_link_libraries(expert_requant_test PRIVATE mtl_rt ggml-base)
 
 # --- the DeepSeek engine on this Metal runtime (M5MAX-DEEPSEEK-PLAN.md, steps 3+).  The .cu sources are compiled as C++
 # through include/metal_compat, which gives them CUDA's names over the Metal runtime; the kernel entry points they call are

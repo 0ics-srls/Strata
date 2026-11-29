@@ -17,6 +17,7 @@
 #include "ref_quant.h"
 #include "arena_budget.h"
 #include "stream.h"
+#include "expert_requant.h"
 #include "../../tests/coop_probe.h"
 
 #include "strata/core/layer.hpp"
@@ -597,16 +598,32 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
               "beside it (it froze a 128 GB Mac twice); wait for it to finish, or set STRATA_METAL_IGNORE_REPACK=1";
         return false;
     }
+    // 0ics: STRATA_METAL_EXPERT_FMT=<gate/up>,<down> - the routed experts rewritten in another format at load: the window
+    // reads a compact image in memory instead of the file (expert_requant.h); read once here
+    ExpertFmt efmt;
+    if (const char* e = std::getenv("STRATA_METAL_EXPERT_FMT"); e && *e) {
+        std::string ferr;
+        if (!parse_expert_fmt(e, efmt, ferr)) { err = ferr; return false; }
+    }
     if (!f_.open(shard1, err)) return false;
     cx_ = std::make_unique<mtl::Context>();
     cx_->start_keep_warm();   // 0ics: no parked GPU between an agent's requests
     stream_ = ExpertStream::wanted(f_, *cx_);
+    if (stream_ && efmt.on()) { err = "STRATA_METAL_EXPERT_FMT needs the experts in memory: this model streams them from the SSD"; return false; }
+    if (efmt.on()) {
+        double sec = 0;
+        uint64_t img = 0;
+        const int nth = (int) std::max(1u, std::thread::hardware_concurrency());
+        if (!requant_image(f_, efmt, nth, err, &sec, &img)) return false;
+        std::fprintf(stderr, "strata metal: routed experts rewritten as gate/up %s, down %s: a %.2f GB image in memory in %.1f s "
+                             "(%d threads; the file is unchanged)\n", ref::type_name(efmt.gu), ref::type_name(efmt.dn), img / 1e9, sec, nth);
+    }
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
         if (!st_->open(f_, err)) return false;
     } else {
-        {   // read ahead the weights, not the n-gram table: in a Gyro file it is 28.8 GB in the middle of the one file, read by the host from
+        if (!efmt.on()) {   // read ahead the weights, not the n-gram table: in a Gyro file it is 28.8 GB in the middle of the one file, read by the host from
             // the SSD a few rows at a time (src/ngram/ple_reader.cpp), and must not fill the page cache
             const gguf::Tensor* ple = f_.find("per_layer_token_embd.weight");
             if (ple == nullptr) {
@@ -1410,12 +1427,17 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
         // the trellis gate/up: 16 lanes a row, 2 rows a lane (expert_parity --bench --sweep, M4, TQK6, 10 experts: 166.6 us a layer
         // against 174.5 for 32,2,4 and 196.8 for 32,1,4; also the fastest at 2 and 3 tokens)
         const bool tq_ = tg_.type >= 144;
-        const int gl = tq_ ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;
+        // 0ics: the 4-5 bit gate/up types 16 lanes a row (expert_parity --bench, M5 Ultra, 4 tokens: Q4_K 80.8 us against
+        // 85.7 at 32, IQ4_NL 73.3 / 82.0, IQ4_XS 75.5 / 85.2, Q4_0 70.8 / 72.6, Q5_K 93.9 / 97.3; Q8_0 Q6_K Q5_1 stay at 32)
+        const bool g16 = tg_.type == ref::Q4_K || tg_.type == ref::Q5_K || tg_.type == ref::IQ4_XS || tg_.type == ref::IQ4_NL ||
+                         tg_.type == ref::Q4_0;
+        const int gl = tq_ || g16 ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;
         // the down tile: Q2_0 8,1; else 4,2 - but on the M4 (no M5 layout) Q5_1 4,1 and Q8_0 8,1 (4,2 spills there:
-        // 24-36 GB/s, mac-kern 513fc615)
-        const bool m4 = !m5_layout();
-        const int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
-                  dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1)) ? 1 : 2;
+        // 24-36 GB/s, mac-kern 513fc615).  0ics: a Q4_0 down 8,1 (only the rewritten experts have it: 38.1 us against
+        // 43.8 at 4,2, expert_parity --bench)
+        const bool m4 = !m5_layout(), d40 = td.type == ref::Q4_0;
+        const int dl = dq2 || d40 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
+                  dr = dq2 || d40 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1)) ? 1 : 2;
         a.gx_gu = NFF / (gs * (32 / gl) * gr);
         a.gx_dn = N / (ds_ * (32 / dl) * dr);
         mtl::Dispatch r;

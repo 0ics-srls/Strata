@@ -27,6 +27,9 @@ struct File {
     std::map<std::string, std::string> meta_str;
     std::map<std::string, double> meta_num;
     bool open(const std::string& path, std::string& err);
+    // 0ics: the file's mapping replaced by an image in anonymous memory (mmap MAP_ANON, bytes long) the caller built
+    // and whose offsets it set in tensors (expert_requant.h); the File unmaps the image when it ends
+    void adopt(void* image, size_t bytes);
     const Tensor* find(const std::string& name) const {
         auto it = tensors.find(name);
         return it == tensors.end() ? nullptr : &it->second;

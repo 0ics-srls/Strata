@@ -550,6 +550,19 @@ template <> struct W4<T_Q5_1> {   // 32 a block: d, m, qh (32 bits), qs[16] (low
         return half4(w);
     }
 };
+template <> struct W4<T_Q4_0> {   // 0ics: 32 a block: d, qs[16] (low nibbles 0..15, high 16..31), value (code - 8) * d
+    static inline half4 run(device const uchar* row, int k, threadgroup const uint*) {
+        device const uchar* b = row + (k >> 5) * 18;
+        const float d = rdh(b);
+        const int j = k & 31, o = j & 15, hi = j >> 4;
+        float4 w;
+        for (int c = 0; c < 4; ++c) {
+            const uint qv = b[2 + o + c];
+            w[c] = (float(hi ? (qv >> 4) : (qv & 15)) - 8.0f) * d;
+        }
+        return half4(w);
+    }
+};
 template <> struct W4<T_Q4_K> {   // 256 a block: d, dmin, scales[12], qs[128] (64-chunks: low nibbles then high)
     static inline half4 run(device const uchar* row, int k, threadgroup const uint*) {
         device const uchar* b = row + (k >> 8) * 144;
@@ -964,6 +977,7 @@ kernel void mm_down3(device const uchar* W [[buffer(0)]], device const half* HS 
     MMDN3(F, 16, 32, 16, 2) MMDN3(F, 32, 32, 32, 2) MMDN3(F, 16, 64, 32, 1) MMDN3(F, 16, 64, 32, 4)     MMDN3(F, 16, 64, 16, 2) MMDN3(F, 16, 32, 16, 4) MMDN3(F, 16, 64, 32, 5) MMDN3(F, 16, 64, 16, 4)
 MM3_GU(T_Q4_K) MM3_GU(T_Q5_K) MM3_GU(T_Q6_K) MM3_GU(T_Q8_0) MM3_GU(T_IQ4_XS) MM3_GU(T_Q2_0) MM3_GU(T_IQ3_XXS) MM3_GU(T_IQ2_XXS) MM3_GU(T_IQ2_XS) MM3_GU(T_IQ2_S) MM3_GU(T_IQ3_S)
 MM3_DN(T_Q2_0) MM3_DN(T_IQ4_NL) MM3_DN(T_Q5_1) MM3_DN(T_Q8_0)
+MM3_GU(T_Q5_1) MM3_GU(T_Q4_0) MM3_GU(T_IQ4_NL) MM3_DN(T_Q4_0)   // 0ics: the experts requantized at load
 
 // mm_gu4: mm_gu3 with each decoded right operand (TN x TK weights of gate and of up) applied to MS 16-row token
 // tiles (a tile of 16 * MS rows from the plan, tm = 16 * MS): the decode, which bounds mm_gu3, is shared by MS times

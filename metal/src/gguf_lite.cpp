@@ -110,6 +110,12 @@ bool File::open(const std::string& p, std::string& err) {
     return true;
 }
 
+void File::adopt(void* image, size_t bytes) {
+    if (map) munmap(map, map_bytes);
+    map = image;
+    map_bytes = bytes;
+}
+
 File::~File() {
     if (map) munmap(map, map_bytes);
 }

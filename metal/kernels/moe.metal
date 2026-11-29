@@ -331,6 +331,9 @@ GU_SET(T_IQ3_S)
 GU_SET(T_IQ4_XS)   // the IQ3_S pack's gate/up in one layer
 GU_SET(T_Q4_K) GU_SET(T_Q5_K) GU_SET(T_Q6_K) GU_SET(T_Q8_0)   // the UD-Q4/5/6_K_XL packs
 DN_SET(T_Q5_1) DN_SET(T_Q8_0)
+// 0ics: simple-read 4-6 bit gate/up (and a Q4_0 down) for the experts requantized at load (STRATA_METAL_EXPERT_FMT)
+GU_SET(T_Q5_1) GU_SET(T_Q4_0) GU_SET(T_IQ4_NL)
+DN_SET(T_Q4_0)
 DN_SET(T_Q2_0)
 DN_SET(T_Q2_0R)
 DN_SET(T_IQ4_NL)
