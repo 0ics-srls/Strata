@@ -363,6 +363,11 @@ private:
     };
     std::vector<size_t>* layer_starts_ = nullptr;   // 0ics: where body() records Cached::layer_start (run(), else none)
     std::map<int, Cached> wcache_;
+    // 0ics: STRATA_METAL_SLOT_CACHE=1 - the batch windows' graphs by shape (run_slots), as wcache_ is for the solo window;
+    // at most 64 shapes, the least recently used goes first
+    std::map<std::vector<int64_t>, Cached> scache_;
+    std::map<std::vector<int64_t>, uint64_t> scache_used_;
+    uint64_t scache_tick_ = 0, scache_built_ = 0, scache_reused_ = 0;
     std::vector<std::pair<int, int>>* rec_ = nullptr;
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
     std::unique_ptr<ExpertStream> st_;
@@ -1303,7 +1308,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
             d.grid[1] = nt;
             d.tg[0] = 256;
             push(ds, d);
-            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 0 + 4 * g});
             mtl::Dispatch s;
             s.p = P(lqsa_, "qsa_score", {}, "qsa_score");
             s.args = {mtl::Arg::B(qidx_), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(scores_),
@@ -1314,7 +1319,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
             const bool sel = !(fuse_ && pos0 + nt <= 2051);
             if (sel) {
                 push(ds, s);
-                if (rec_) rec_->push_back({(int) ds.size() - 1, 2});
+                if (rec_) rec_->push_back({(int) ds.size() - 1, 2 + 4 * g});
             }
             mtl::Dispatch k;
             k.p = P(lqsa_, "qsa_topk2", {}, "qsa_topk");
@@ -1323,7 +1328,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
             k.tg[0] = 1024;
             if (sel) {
                 push(ds, k);
-                if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+                if (rec_) rec_->push_back({(int) ds.size() - 1, 0 + 4 * g});
             }
             mtl::Dispatch at;
             at.p = P(lqsa_, "qsa_attn", {}, "qsa_attn");
@@ -1334,7 +1339,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
             at.grid[2] = nt;
             at.tg[0] = 256;
             push(ds, at);
-            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 0 + 4 * g});
             mtl::Dispatch m;
             m.p = P(lqsa_, "qsa_merge", {}, "qsa_merge");
             QsaArgs am = a;
@@ -1344,7 +1349,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
             m.grid[1] = nt;
             m.tg[0] = 256;
             push(ds, m);
-            if (rec_) rec_->push_back({(int) ds.size() - 1, 1});
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 1 + 4 * g});
         }
         auto ilo = il_on_ ? il_.find("out." + std::to_string(l)) : il_.end();
         if (ilo != il_.end()) gemv_il(ds, ilo->second, XQ_, ntok, bo_, 0, N, bo_, 0, N, bo_, 0, N);
@@ -2303,8 +2308,14 @@ bool Window::run_slots(int S, const int* rows, const int32_t* tokens, const int6
         gs.push_back(g);
     }
     const double t0 = now_ms();
-    // the main session's last commit folds now: this window rewrites the inputs its fold reads (qkvL_ ...)
-    if (pend_fold_ > 0) {
+    static const bool slot_cache = [] {
+        const char* e = std::getenv("STRATA_METAL_SLOT_CACHE");
+        return e && std::string(e) == "1";
+    }();
+    // the main session's last commit folds now: this window rewrites the inputs its fold reads (qkvL_ ...); with the
+    // slot cache it is the head of the window's own graph (as run() does), not a command buffer of its own
+    const int fold_n = pend_fold_;
+    if (pend_fold_ > 0 && !slot_cache) {
         std::vector<mtl::Dispatch> fd;
         nb_ = false;
         fold(fd, pend_fold_, 1 - hp_);
@@ -2344,11 +2355,58 @@ bool Window::run_slots(int S, const int* rows, const int32_t* tokens, const int6
     win_head_ = true;
     rec_ = nullptr;
     cuts_ = nullptr;
-    std::vector<mtl::Dispatch> ds;
-    nb_ = false;
-    body(ds, S, gs.data(), (int) gs.size(), true);
-    last_gpu_ms_ = 1000.0 * cx_->run_graph(ds);
-    last_n_disp_ = (int) ds.size();
+    if (slot_cache) {
+        // the shape: what body() and the fold bind (rows, groups, the slots' history parity, the selection, M-RoPE)
+        std::vector<int64_t> key = {S, fold_n, hp_, mrope_on() ? 1 : 0};
+        for (const Grp& g : gs)
+            key.insert(key.end(), {g.seq, g.row0, g.n, seqs_[(size_t) g.seq].hp, (fuse_ && g.pos0 + g.n <= 2051) ? 0 : 1});
+        pend_fold_ = 0;
+        auto hit = scache_.find(key);
+        if (hit == scache_.end()) {
+            if (scache_.size() >= 64) {
+                auto old = std::min_element(scache_used_.begin(), scache_used_.end(),
+                                            [](const auto& a, const auto& b) { return a.second < b.second; });
+                scache_.erase(old->first);
+                scache_used_.erase(old);
+            }
+            Cached& c = scache_[key];
+            rec_ = &c.qsa;
+            layer_starts_ = &c.layer_start;
+            nb_ = false;
+            if (fold_n > 0) fold(c.ds, fold_n, 1 - hp_);
+            body(c.ds, S, gs.data(), (int) gs.size(), true);
+            rec_ = nullptr;
+            layer_starts_ = nullptr;
+            hit = scache_.find(key);
+            ++scache_built_;
+        } else {
+            // the same shape: only the positions change (each group's QSA cells and score grid)
+            for (const auto& [i, code] : hit->second.qsa) {
+                const int kind = code % 4, gi = code / 4;
+                const Grp& g = gs[(size_t) gi];
+                mtl::Dispatch& d = hit->second.ds[(size_t) i];
+                QsaArgs a{(uint32_t) g.pos0, 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : g.n), eps_, (uint32_t) g.row0};
+                mtl::Arg* qa = nullptr;
+                for (auto& x : d.args)
+                    if (!x.bytes.empty()) qa = &x;
+                std::memcpy(qa->bytes.data(), &a, sizeof a);
+                if (kind == 2) d.grid[0] = (uint32_t) (((g.pos0 + g.n) / 4 + 1 + 7) / 8);
+            }
+            ++scache_reused_;
+        }
+        scache_used_[key] = ++scache_tick_;
+        last_gpu_ms_ = 1000.0 * run_ds(hit->second);
+        last_n_disp_ = (int) hit->second.ds.size();
+        if ((scache_built_ + scache_reused_) % 64 == 0)
+            std::fprintf(stderr, "strata metal: slot graphs built %llu, reused %llu (STRATA_METAL_SLOT_CACHE)\n",
+                         (unsigned long long) scache_built_, (unsigned long long) scache_reused_);
+    } else {
+        std::vector<mtl::Dispatch> ds;
+        nb_ = false;
+        body(ds, S, gs.data(), (int) gs.size(), true);
+        last_gpu_ms_ = 1000.0 * cx_->run_graph(ds);
+        last_n_disp_ = (int) ds.size();
+    }
     // a one-row group committed its row in the step (as a solo one-token window): its history turns now
     for (const Grp& g : gs)
         if (g.n == 1 || partial_) seqs_[(size_t) g.seq].hp = 1 - seqs_[(size_t) g.seq].hp;
