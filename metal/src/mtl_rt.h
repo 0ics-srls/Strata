@@ -134,6 +134,12 @@ public:
     // 0ics: the last run_graph's wall seconds encoding (command buffer to endEncoding) and waiting (commit to the end
     // of the wait); the window's profile (STRATA_METAL_PROFILE) adds them up
     double last_encode_s = 0.0, last_wait_s = 0.0, last_gpu_s = 0.0;
+    // 0ics (from the inkling-mac branch): run_graph as one command buffer per piece [cuts[k-1], cuts[k]), each committed
+    // as soon as it is encoded, so the GPU starts on the first piece while the CPU encodes the rest.  The queue runs them
+    // in commit order and the buffers are tracked, so a piece's reads follow the earlier pieces' writes; a piece's first
+    // dispatch needs no barrier.  Cuts out of order, empty or past the end are skipped.  Returns the GPU seconds from the
+    // first piece's start to the last one's end; waits as run_graph does (set_spin).
+    double run_graph_pieces(const std::vector<Dispatch>& ds, const std::vector<size_t>& cuts);
     uint64_t last_graph_id = 0;   // counts the run_graph calls: a profile adds a graph once
     // 0ics: run_graph without the wait - commits and returns a token (the command buffer); wait_graph(token) waits for
     // it and returns its GPU seconds.  The command buffers of the queue run in commit order (each sees the writes of

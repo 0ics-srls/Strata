@@ -4,6 +4,8 @@
 //   - as it ships (waitUntilCompleted, tracked buffers),
 //   - with set_spin(true) (wait_spin: spin on the command buffer's status, then block),
 //   - on buffers made by alloc_untracked (no hazard tracking: the graph's barriers alone order the dispatches),
+//   - with run_graph_pieces: one command buffer per piece, cut at {16, 32, 48}, and with cuts that are empty or out
+//     of range ({}, {0}, {64, 200}),
 // and compared byte for byte with the same arithmetic on the CPU.
 //
 //   graph_modes_test        ALL PASS (exit 0) or the mode that differs (exit 1)
@@ -27,8 +29,9 @@ std::vector<uint32_t> cpu_chain(const std::vector<uint32_t>& in) {
 }
 
 // the chain ping-pongs between two buffers: step s reads bufs[s % 2] and writes bufs[1 - s % 2]
+// cuts == nullptr: run_graph; else run_graph_pieces with those cuts
 bool run_mode(mtl::Context& cx, const mtl::Pipeline& p, mtl::Buffer (&bufs)[2], const std::vector<uint32_t>& in,
-              const std::vector<uint32_t>& want, const char* name) {
+              const std::vector<uint32_t>& want, const char* name, const std::vector<size_t>* cuts = nullptr) {
     std::memcpy(bufs[0].ptr, in.data(), in.size() * 4);
     std::memset(bufs[1].ptr, 0, in.size() * 4);
     std::vector<mtl::Dispatch> ds;
@@ -45,7 +48,8 @@ bool run_mode(mtl::Context& cx, const mtl::Pipeline& p, mtl::Buffer (&bufs)[2], 
     bool ok = true;
     for (int rep = 0; rep < 8 && ok; ++rep) {
         std::memcpy(bufs[0].ptr, in.data(), in.size() * 4);
-        cx.run_graph(ds);
+        if (cuts) cx.run_graph_pieces(ds, *cuts);
+        else cx.run_graph(ds);
         ok = std::memcmp(bufs[kSteps % 2].ptr, want.data(), want.size() * 4) == 0;
     }
     std::printf("%-28s %s\n", name, ok ? "PASS" : "DIFFERENT");
@@ -67,6 +71,14 @@ int main() {
         fails += run_mode(cx, p, b, in, want, "tracked, waitUntilCompleted") ? 0 : 1;
         cx.set_spin(true);
         fails += run_mode(cx, p, b, in, want, "tracked, spin wait") ? 0 : 1;
+        cx.set_spin(false);
+        const std::vector<size_t> c3 = {16, 32, 48}, c0 = {}, cz = {0}, cx2 = {64, 200};
+        fails += run_mode(cx, p, b, in, want, "pieces {16, 32, 48}", &c3) ? 0 : 1;
+        fails += run_mode(cx, p, b, in, want, "pieces {}", &c0) ? 0 : 1;
+        fails += run_mode(cx, p, b, in, want, "pieces {0}", &cz) ? 0 : 1;
+        fails += run_mode(cx, p, b, in, want, "pieces {64, 200}", &cx2) ? 0 : 1;
+        cx.set_spin(true);
+        fails += run_mode(cx, p, b, in, want, "pieces {16, 32, 48}, spin", &c3) ? 0 : 1;
         cx.set_spin(false);
     }
     {

@@ -359,7 +359,9 @@ private:
         std::vector<mtl::Dispatch> ds;
         std::vector<int> cuts;                  // SSD streaming: the segment ends (one per layer, before its experts)
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
+        std::vector<size_t> layer_start;         // 0ics: the index of each layer's first dispatch (body(): layers 0..47)
     };
+    std::vector<size_t>* layer_starts_ = nullptr;   // 0ics: where body() records Cached::layer_start (run(), else none)
     std::map<int, Cached> wcache_;
     std::vector<std::pair<int, int>>* rec_ = nullptr;
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
@@ -1449,6 +1451,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
     cuts_ = stream_ ? &cw.cuts : nullptr;
+    layer_starts_ = &cw.layer_start;
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
     if (fold_n > 0) fold(ds, fold_n, 1 - hp_);   // the last window's commit (hp_ already turned)
@@ -1460,6 +1463,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     rec_ = nullptr;
     cuts_ = nullptr;
+    layer_starts_ = nullptr;
     seg_T_ = Tn;
     const double r0 = now_ms();
     last_gpu_ms_ = 1000.0 * run_ds(cw);
@@ -1478,6 +1482,7 @@ void Window::body(std::vector<mtl::Dispatch>& ds, int Tn, const Grp* gs, int ng,
         gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
     }
     cur_inj_ = 0;
+    if (layer_starts_) layer_starts_->push_back(ds.size());
     layer(ds, 0, Tn, gs, ng);
     if (ple_on_) {
         // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
@@ -1522,7 +1527,10 @@ void Window::body(std::vector<mtl::Dispatch>& ds, int Tn, const Grp* gs, int ng,
             push(ds, g4);
         }
     }
-    for (int l = 1; l < 48; ++l) layer(ds, l, Tn, gs, ng);
+    for (int l = 1; l < 48; ++l) {
+        if (layer_starts_) layer_starts_->push_back(ds.size());
+        layer(ds, l, Tn, gs, ng);
+    }
     // ---- the final mixer and the head
     gr_read(ds, "output_hc", true, XA_, true, Tn);
     if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
@@ -1544,6 +1552,19 @@ void Window::body(std::vector<mtl::Dispatch>& ds, int Tn, const Grp* gs, int ng,
 }
 
 double Window::run_ds(Cached& c) {
+    // 0ics: STRATA_METAL_CB_PIECES=N (N >= 2): the window in N command buffers cut at layers 48 k / N, each committed once
+    // encoded (Context::run_graph_pieces); unset, 0 or 1: one command buffer, as before
+    static const int pieces = [] {
+        const char* e = std::getenv("STRATA_METAL_CB_PIECES");
+        const int n = e ? std::atoi(e) : 0;
+        if (n >= 2) std::fprintf(stderr, "strata metal: the decode window in %d command buffers (STRATA_METAL_CB_PIECES)\n", n);
+        return n >= 2 ? std::min(n, 48) : 0;
+    }();
+    if (!stream_ && pieces >= 2 && c.layer_start.size() == 48) {
+        std::vector<size_t> cuts;
+        for (int k = 1; k < pieces; ++k) cuts.push_back(c.layer_start[(size_t) (48 * k / pieces)]);
+        return cx_->run_graph_pieces(c.ds, cuts);
+    }
     if (!stream_) return cx_->run_graph(c.ds);
     return cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
 }

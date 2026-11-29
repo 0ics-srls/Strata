@@ -1157,6 +1157,43 @@ double Context::run_graph(const std::vector<Dispatch>& ds) {
     }
 }
 
+double Context::run_graph_pieces(const std::vector<Dispatch>& ds, const std::vector<size_t>& cuts) {
+    @autoreleasepool {
+        kw_mark_work();
+        const auto tw0 = std::chrono::steady_clock::now();
+        id<MTLCommandBuffer> first = nil, last = nil;
+        size_t i = 0;
+        for (size_t c = 0; c <= cuts.size(); ++c) {
+            const size_t end = c < cuts.size() ? std::min(cuts[c], ds.size()) : ds.size();
+            if (end <= i) continue;
+            id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            for (size_t j = i; j < end; ++j) {
+                if (j > i && ds[j].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                encode(enc, ds[j]);
+            }
+            [enc endEncoding];
+            [cb commit];
+            if (first == nil) first = cb;
+            last = cb;
+            i = end;
+        }
+        const auto te = std::chrono::steady_clock::now();
+        last_encode_s = std::chrono::duration<double>(te - tw0).count();
+        if (last == nil) { last_wait_s = 0.0; last_gpu_s = 0.0; ++last_graph_id; return 0.0; }
+        if (g_spin_wait) wait_spin(last);
+        else [last waitUntilCompleted];
+        last_wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
+        if (last.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[last.error localizedDescription] UTF8String]);
+            std::exit(5);
+        }
+        last_gpu_s = last.GPUEndTime - first.GPUStartTime;
+        ++last_graph_id;
+        return last_gpu_s;
+    }
+}
+
 void* Context::submit_graph(const std::vector<Dispatch>& ds) {
     @autoreleasepool {
         kw_mark_work();
