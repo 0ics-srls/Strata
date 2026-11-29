@@ -957,6 +957,8 @@ void Window::build_il() {
         else add("qkv", {"attn_q.weight", "attn_k.weight", "attn_v.weight"});
         // 1280 rows: too few threadgroups without a K split (STRATA_METAL_IL=2 to try it anyway)
         if (std::atoi(std::getenv("STRATA_METAL_IL")) >= 2) add("shgu", {"ffn_gate_shexp.weight", "ffn_up_shexp.weight"});
+        // 0ics: STRATA_METAL_IL=3 - the output projections too (one output: end0 = end1 = n_out)
+        if (std::atoi(std::getenv("STRATA_METAL_IL")) >= 3) add("out", {l % 4 != 3 ? "ssm_out.weight" : "attn_output.weight"});
     }
     size_t tot = 0;
     for (const Grp& g : gs) {
@@ -1215,7 +1217,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
             (void) self_commit;   // the history ping-pong turns after the window (run) or at commit
         }
         if (!fy) xprep(ds, yg_, XY_, 6144);
-        gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
+        auto ilo = il_on_ ? il_.find("out." + std::to_string(l)) : il_.end();
+        if (ilo != il_.end()) gemv_il(ds, ilo->second, XY_, ntok, bo_, 0, N, bo_, 0, N, bo_, 0, N);
+        else gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
     } else {
         const int qi = l / 4;
         auto ilq = il_on_ ? il_.find("qkv." + std::to_string(l)) : il_.end();
@@ -1294,7 +1298,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
             push(ds, m);
             if (rec_) rec_->push_back({(int) ds.size() - 1, 1});
         }
-        gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
+        auto ilo = il_on_ ? il_.find("out." + std::to_string(l)) : il_.end();
+        if (ilo != il_.end()) gemv_il(ds, ilo->second, XQ_, ntok, bo_, 0, N, bo_, 0, N, bo_, 0, N);
+        else gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
     }
     // ---- the MoE
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
