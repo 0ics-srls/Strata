@@ -4,14 +4,17 @@
 // runs moe_route's body (the softmax / top-10 / weights, then the plan) with its 512 threads (= n_expert) and resets
 // the counter.  No threadgroup waits for another.  ids / w / plan are bitwise moe_route's.
 // Buffers: W, xp, s16, logits, args (GemvArgs: n_out = n_expert), ids, w, plan, MoeArgs, counter (one uint, zero).
+// 0ics: the logits cross threadgroups, so they are written and read with (relaxed) atomic stores and loads: on the M5
+// Ultra plain stores and loads go through caches the other cores do not see, and the device-scope fences alone did not
+// make them visible (gridbar_bench --check, feature 34 block 08: plain 24 M stale flags, atomic store + load 0).
 
-static inline void route_body(device const float* logits, device int* ids, device float* w, device int* plan,
+static inline void route_body(device float* logits, device int* ids, device float* w, device int* plan,
                               constant MoeArgs& a, ushort tid, ushort nth, ushort sg, ushort lane, threadgroup int* s_grp,
                               threadgroup int* s_ent) {
     if (sg < a.n_tok) {
-        device const float* l = logits + sg * 512;
+        device atomic_uint* l = (device atomic_uint*)logits + sg * 512;
         float v[16];
-        for (int i = 0; i < 16; ++i) v[i] = l[lane + 32 * i];
+        for (int i = 0; i < 16; ++i) v[i] = as_type<float>(atomic_load_explicit(l + lane + 32 * i, memory_order_relaxed));
         float mx = -INFINITY;
         for (int i = 0; i < 16; ++i) mx = max(mx, v[i]);
         for (ushort m = 16; m > 0; m >>= 1) mx = max(mx, simd_shuffle_xor(mx, m));
@@ -87,7 +90,8 @@ kernel void router_route(device const uchar* W [[buffer(0)]], device const float
     }
     for (int t = 0; t < NTOK; ++t) {
         const float v = lane_sum<32>(acc[t]);
-        if (lane == 0 && row < int(ga.n_out)) logits[t * int(ga.y_stride) + row] = v;
+        if (lane == 0 && row < int(ga.n_out))
+            atomic_store_explicit((device atomic_uint*)logits + t * int(ga.y_stride) + row, as_type<uint>(v), memory_order_relaxed);
     }
     // the last threadgroup to finish routes
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);

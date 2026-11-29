@@ -23,10 +23,11 @@ mkdir -p "$USCITA"
 cmake -S metal -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR="$cache/metal-cpp-$sha/metal-cpp" \
   -DSTRATA_GGML_DIR="$cache/llama.cpp-$llama" > "$USCITA/cmake.log" 2>&1 || { tail -20 "$USCITA/cmake.log" >&2; exit 1; }
 
-# the parity tests green on the M5 Ultra (29/11); fuse_parity is red there until block 08 of feature 34 repairs it
+# the parity tests, green on the M5 Ultra (fuse_parity since feature 34 block 08; graph_modes_test, hc2_parity and
+# il_gemv_parity are feature 34's own; gridbar_bench --check runs after them)
 PROVE_VERDI=(runtime_hello gr_parity gr2_parity hc_il_parity gdn_parity gemv_parity route_parity qsa_parity sample_parity
-             pair_parity mma_parity expert_parity dense_mm_parity gdn_prompt_parity qsa_prompt_parity moe_mm_parity prompt_parity)
-PROVE_ROSSE=(fuse_parity)
+             pair_parity mma_parity expert_parity dense_mm_parity gdn_prompt_parity qsa_prompt_parity moe_mm_parity prompt_parity
+             fuse_parity graph_modes_test hc2_parity il_gemv_parity)
 
 azione=${1:-}; shift || true
 case "$azione" in
@@ -44,17 +45,15 @@ case "$azione" in
     cmake --build "$B" --target "$t" > "$USCITA/parita-$t.log" 2>&1 || { tail -30 "$USCITA/parita-$t.log"; exit 1; }
     cd "$B" && exec "./$t" "$@" ;;
   prove)
-    cmake --build "$B" --target "${PROVE_VERDI[@]}" "${PROVE_ROSSE[@]}" > "$USCITA/prove.log" 2>&1 \
+    cmake --build "$B" --target "${PROVE_VERDI[@]}" gridbar_bench > "$USCITA/prove.log" 2>&1 \
       || { tail -30 "$USCITA/prove.log"; exit 1; }
     cd "$B"
     for t in "${PROVE_VERDI[@]}"; do
       if "./$t" > "$USCITA/prova-$t.log" 2>&1; then echo "$t: ok"
       else rc=$?; tail -15 "$USCITA/prova-$t.log"; echo "$t: FAILED ($rc)"; exit 1; fi
     done
-    for t in "${PROVE_ROSSE[@]}"; do
-      rc=0; "./$t" > "$USCITA/prova-$t.log" 2>&1 || rc=$?
-      echo "$t: $rc"
-    done ;;
+    if ./gridbar_bench --check > "$USCITA/prova-gridbar_bench.log" 2>&1; then echo "gridbar_bench --check: ok"
+    else rc=$?; tail -15 "$USCITA/prova-gridbar_bench.log"; echo "gridbar_bench --check: FAILED ($rc)"; exit 1; fi ;;
   qualita)
     n=${1:?the run name}; shift
     PY="$HOME/.mac/in-servizio/motori/strata/terminal/python/bin/python3"
