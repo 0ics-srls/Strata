@@ -24,10 +24,10 @@ cmake -S metal -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR="$cac
   -DSTRATA_GGML_DIR="$cache/llama.cpp-$llama" > "$USCITA/cmake.log" 2>&1 || { tail -20 "$USCITA/cmake.log" >&2; exit 1; }
 
 # the parity tests, green on the M5 Ultra (fuse_parity since feature 34 block 08; graph_modes_test, hc2_parity and
-# il_gemv_parity are feature 34's own; gridbar_bench --check runs after them)
+# il_gemv_parity, gdn_layer_parity are feature 34's own; gridbar_bench --check runs after them)
 PROVE_VERDI=(runtime_hello gr_parity gr2_parity hc_il_parity gdn_parity gemv_parity route_parity qsa_parity sample_parity
              pair_parity mma_parity expert_parity dense_mm_parity gdn_prompt_parity qsa_prompt_parity moe_mm_parity prompt_parity
-             fuse_parity graph_modes_test hc2_parity il_gemv_parity)
+             fuse_parity graph_modes_test hc2_parity il_gemv_parity gdn_layer_parity)
 
 azione=${1:-}; shift || true
 case "$azione" in

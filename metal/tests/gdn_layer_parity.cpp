@@ -191,9 +191,10 @@ int main(int argc, char** argv) {
             chain(0, 0, commit, da);
             cx.run(da);
             std::vector<float> stA((float*)state.ptr, (float*)state.ptr + st_elems), hA((float*)histO.ptr, (float*)histO.ptr + C * 3);
-            // the persistent kernel, from the same state, twice (the barrier counters reset themselves)
+            // the persistent kernel, from the same state, 20 times (the barrier counters reset themselves; a stale
+            // read in any run shows as a difference)
             bool ok = true;
-            for (int rep = 0; rep < 3 && ok; ++rep) {
+            for (int rep = 0; rep < 20 && ok; ++rep) {
                 reset_state();
                 std::vector<mtl::Dispatch> db;
                 persistent(pl, ng, 0, 0, commit, db);
@@ -213,7 +214,7 @@ int main(int argc, char** argv) {
                 }
                 const double l2 = std::sqrt(se / std::max(sr, 1e-30));
                 ok = proj && ybit && stbit && hbit && untouched && l2 < 1e-5;
-                std::printf("parity ntok %d commit %u NG %d run %d: projections %s, y %s, state %s, history %s%s, bo rel L2 %.2e  %s\n",
+                if (!ok || rep == 19) std::printf("parity ntok %d commit %u NG %d run %d: projections %s, y %s, state %s, history %s%s, bo rel L2 %.2e  %s\n",
                             nt, commit, ng, rep, proj ? "bitwise" : "DIFFERENT", ybit ? "bitwise" : "DIFFERENT",
                             stbit ? "bitwise" : "DIFFERENT", hbit ? "bitwise" : "DIFFERENT",
                             commit ? "" : (untouched ? ", verify left the state" : ", verify CHANGED the state"), l2,
