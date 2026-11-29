@@ -474,6 +474,12 @@ private:
     // Q8_0 rows dequantized: the same values), keyed "<layer>.a" (hc_attn) / "<layer>.f" (hc_ffn)
     struct Hc2T { size_t dq = 0, ds = 0, uq = 0, us = 0, inj = 0; };
     bool hc2_on_ = false;
+    // 0ics: STRATA_METAL_GDN_PERSIST=1 - a GDN layer's mixer (projections, recurrence, ssm_out) in one persistent
+    // dispatch (gdn_layer.metal), on the IL32 groups "gdnp.L" (qkv + gate + alpha + beta) and "gdnpo.L" (ssm_out);
+    // STRATA_METAL_GDN_PERSIST_NG: its threadgroups (default 40)
+    bool gdnp_on_ = false;
+    int lgdnp_ = -1, gdnp_ng_ = 40;
+    mtl::Buffer gdnp_part_, gdnp_bar_;
     int lhc2_ = -1;
     mtl::Buffer HC2_, hc2_loP_, hc2_injP_, hc2_ssP_;
     std::map<std::string, Hc2T> hc2_;
@@ -772,8 +778,17 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     {
         const char* e = std::getenv("STRATA_METAL_IL");
-        il_on_ = e && std::atoi(e) > 0 && !stream_;
+        const char* gp = std::getenv("STRATA_METAL_GDN_PERSIST");
+        gdnp_on_ = gp && std::string(gp) == "1" && !stream_;
+        if (const char* n = std::getenv("STRATA_METAL_GDN_PERSIST_NG")) gdnp_ng_ = std::max(5, std::min(80, std::atoi(n)));
+        il_on_ = ((e && std::atoi(e) > 0) || gdnp_on_) && !stream_;
         if (il_on_) build_il();
+        if (gdnp_on_) {
+            lgdnp_ = cx_->compile({"gdn.metal", "gridbar.metal", "il_gemv.metal", "gdn_layer.metal"}, "#define NO_GGML_COMMON 1\n");
+            gdnp_part_ = A(4 * 16 * MAXT * N);
+            gdnp_bar_ = A(64 * 48);
+            std::fprintf(stderr, "strata metal: GDN mixers in one persistent dispatch (STRATA_METAL_GDN_PERSIST), %d threadgroups\n", gdnp_ng_);
+        }
     }
     {
         const char* e = std::getenv("STRATA_METAL_HC2");
@@ -942,23 +957,31 @@ void Window::build_il() {
     std::vector<Grp> gs;
     for (int l = 0; l < 48; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
-        auto add = [&](const std::string& key, std::initializer_list<const char*> names) {
+        auto add = [&](const std::string& key, std::initializer_list<const char*> names, bool each32 = true) {
             Grp g{key + "." + std::to_string(l), {}};
+            int64_t rows = 0;
             for (const char* n : names) {
                 const gguf::Tensor* t = f_.find(b + n);
-                if (!t || t->type != ref::Q8_0 || t->shape.size() != 2 || t->shape[1] % 32 || t->shape[0] % 32 ||
+                if (!t || t->type != ref::Q8_0 || t->shape.size() != 2 || (each32 && t->shape[1] % 32) || t->shape[0] % 32 ||
                     (!g.ts.empty() && t->shape[0] != g.ts[0]->shape[0]))
                     return;
                 g.ts.push_back(t);
+                rows += (int64_t) t->shape[1];
             }
+            if (rows % 32) return;
             gs.push_back(g);
         };
+        const int il_level = std::getenv("STRATA_METAL_IL") ? std::atoi(std::getenv("STRATA_METAL_IL")) : 0;
         if (l % 4 != 3) add("qkvz", {"attn_qkv.weight", "attn_gate.weight"});
         else add("qkv", {"attn_q.weight", "attn_k.weight", "attn_v.weight"});
         // 1280 rows: too few threadgroups without a K split (STRATA_METAL_IL=2 to try it anyway)
-        if (std::atoi(std::getenv("STRATA_METAL_IL")) >= 2) add("shgu", {"ffn_gate_shexp.weight", "ffn_up_shexp.weight"});
+        if (il_level >= 2) add("shgu", {"ffn_gate_shexp.weight", "ffn_up_shexp.weight"});
         // 0ics: STRATA_METAL_IL=3 - the output projections too (one output: end0 = end1 = n_out)
-        if (std::atoi(std::getenv("STRATA_METAL_IL")) >= 3) add("out", {l % 4 != 3 ? "ssm_out.weight" : "attn_output.weight"});
+        if (il_level >= 3) add("out", {l % 4 != 3 ? "ssm_out.weight" : "attn_output.weight"});
+        if (gdnp_on_ && l % 4 != 3) {
+            add("gdnp", {"attn_qkv.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight"}, false);
+            add("gdnpo", {"ssm_out.weight"});
+        }
     }
     size_t tot = 0;
     for (const Grp& g : gs) {
@@ -1172,7 +1195,32 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
     const std::string b = "blk." + std::to_string(l) + ".";
     // ---- the mixer: layer 1's read after the PLE is not applied again (its pending write was applied before it)
     gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_), XA_, false, ntok);
-    if (l % 4 != 3) {
+    auto gpq = gdnp_on_ && l % 4 != 3 && !batch && ntok <= 4 ? il_.find("gdnp." + std::to_string(l)) : il_.end();
+    auto gpo = gpq != il_.end() ? il_.find("gdnpo." + std::to_string(l)) : il_.end();
+    if (gpq != il_.end() && gpo != il_.end()) {
+        // 0ics: STRATA_METAL_GDN_PERSIST - the mixer in one dispatch: the same inputs (XA_'s raw plane, the state, the
+        // conv history) and outputs (qkvL_ / zL_ / alL_ / beL_ kept for the fold, the committed state and history, bo_)
+        const int gi = l - l / 4;
+        const size_t o_qkv = (size_t) gi * MAXT * 10240 * 4, o_ab = (size_t) gi * MAXT * 48 * 4, o_z = (size_t) gi * MAXT * 6144 * 4;
+        const uint32_t cm = ntok == 1 ? 1u : !partial_ ? 0u : win_head_ ? (0x100u | 1u) : 1u;
+        struct GLArgs { uint32_t commit; float eps; uint32_t splits, pad; };
+        const GLArgs ga{cm, eps_, (uint32_t) std::max(1, std::min(16, gdnp_ng_ / 5)), 0};
+        const int hp = hp_;
+        mtl::Dispatch d;
+        d.p = P(lgdnp_, "gdn_layer_p", mtl::Constants().i(2, ntok).i(30, gdnp_ng_),
+                "gdn_layer_p#" + std::to_string(ntok) + "#" + std::to_string(gdnp_ng_));
+        d.args = {mtl::Arg::B(IL_, gpq->second.q), mtl::Arg::B(IL_, gpq->second.s), mtl::Arg::B(XA_.b, 0),
+                  mtl::Arg::B(IL_, gpo->second.q), mtl::Arg::B(IL_, gpo->second.s), mtl::Arg::B(gst_[(size_t) gi]),
+                  mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv), mtl::Arg::B(zL_, o_z),
+                  mtl::Arg::B(alL_, o_ab), mtl::Arg::B(beL_, o_ab), mtl::Arg::B(W_, T(b + "ssm_conv1d.weight").offset),
+                  mtl::Arg::B(W_, T(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, T(b + "ssm_a").offset),
+                  mtl::Arg::B(W_, T(b + "ssm_norm.weight").offset), mtl::Arg::B(yg_), mtl::Arg::B(gdnp_part_),
+                  mtl::Arg::B(gdnp_bar_, (size_t) gi * 64), mtl::Arg::B(bo_), mtl::Arg::B(ghist_[1 - hp][(size_t) gi]),
+                  mtl::Arg::V(ga)};
+        d.grid[0] = (uint32_t) gdnp_ng_;
+        d.tg[0] = 512;
+        push(ds, d);
+    } else if (l % 4 != 3) {
         const int gi = l - l / 4;
         const size_t o_qkv = (size_t) gi * MAXT * 10240 * 4, o_ab = (size_t) gi * MAXT * 48 * 4, o_z = (size_t) gi * MAXT * 6144 * 4;
         auto ilq = il_on_ ? il_.find("qkvz." + std::to_string(l)) : il_.end();

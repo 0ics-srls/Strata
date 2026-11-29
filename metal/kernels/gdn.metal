@@ -31,25 +31,28 @@ struct GdnArgs {
 // is free to use as many registers as the 128-row state needs and a pipeline can end up with
 // maxTotalThreadsPerThreadgroup below the launch size: an M2 Max gave 448 for the GDN_NTOK >= 2 specializations, and
 // Metal then skips the dispatch without an error (#2323).  The attribute makes the compiler fit the launch size.
-template <int IB>
-[[max_total_threads_per_threadgroup(IB * 128)]]
-kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[buffer(1)]],
-                     device const float* qkv [[buffer(2)]], device const float* alpha [[buffer(3)]],
-                     device const float* beta [[buffer(4)]], device const float* z [[buffer(5)]],
-                     device const float* conv_w [[buffer(6)]], device const float* dt [[buffer(7)]],
-                     device const float* ssm_a [[buffer(8)]], device const float* gamma [[buffer(9)]],
-                     device float* y [[buffer(10)]], constant GdnArgs& a [[buffer(11)]],
-                     device float* hist_out [[buffer(12)]],
-                     uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+// 0ics: the head's work as a function, so gdn_layer.metal's persistent kernel runs the same arithmetic in the same
+// order (feature 34 block 09).  AT = true: qkv / alpha / beta / z are read and y is written as relaxed device atomics -
+// values that cross threadgroups INSIDE one dispatch must be on the M5 Ultra (gridbar.metal); y is then the raw plane
+// only (the caller passes plane = 0).  The threadgroup arrays are the caller's.
+static inline float gdn_ld(device float* p, int i, bool at) {
+    return at ? as_type<float>(atomic_load_explicit((device atomic_uint*)p + i, memory_order_relaxed)) : p[i];
+}
+static inline void gdn_st(device float* p, int i, float v, bool at) {
+    if (at) atomic_store_explicit((device atomic_uint*)p + i, as_type<uint>(v), memory_order_relaxed);
+    else p[i] = v;
+}
+
+template <int IB, bool AT>
+static inline void gdn_head(const int h, device float* state, device float* hist, device float* qkv, device float* alpha,
+                            device float* beta, device float* z, device const float* conv_w, device const float* dt,
+                            device const float* ssm_a, device const float* gamma, device float* y, const GdnArgs a,
+                            device float* hist_out, ushort tid, ushort sg, ushort lane, threadgroup float* qs,
+                            threadgroup float* ks, threadgroup float* vs, threadgroup float (*red)[128],
+                            threadgroup float* part, threadgroup float* gb, threadgroup float* ys) {
     constexpr int S = 128;
-    threadgroup float qs[S], ks[S], vs[S];
     constexpr int RPT = S / IB;   // state rows per thread
-    threadgroup float red[IB][S];
-    threadgroup float part[32];
-    threadgroup float gb[2];
-    threadgroup float ys[S];
-    const int h = int(tg.x), hk = h % int(a.h_k), hv = int(a.h_v);
+    const int hk = h % int(a.h_k), hv = int(a.h_v);
     const int cb = sg & 3, ib = sg >> 2;
     const int j = 32 * cb + lane, i0 = RPT * ib;
     const float scale = 1.0f / sqrt(float(S));
@@ -72,7 +75,7 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
         // conv + SiLU
         float cv = 0.0f;
         if (ch >= 0) {
-            const float in = qkv[t * int(a.channels) + ch];
+            const float in = gdn_ld(qkv, t * int(a.channels) + ch, AT);
             const float vals[4] = {hst[0], hst[1], hst[2], in};
             float s = 0.0f;
             for (int k = 0; k < 4; ++k) s = fma(vals[k], cw[k], s);
@@ -86,12 +89,12 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
         const float ssq = simd_sum(cv * cv);
         if (lane == 0) part[sg] = ssq;
         if (tid == 0) {
-            const float v = alpha[t * hv + h] + dt[h];
+            const float v = gdn_ld(alpha, t * hv + h, AT) + dt[h];
             // log1p(e^v) (Kahan: log(u) * e / (u - 1), u = 1 + e; exact where 1 + e rounds to 1)
             const float e = exp(v), u = 1.0f + e;
             const float sp = v > 20.0f ? v : (u == 1.0f ? e : log(u) * e / (u - 1.0f));
             gb[0] = exp(sp * ssm_a[h]);
-            gb[1] = 1.0f / (1.0f + exp(-beta[t * hv + h]));
+            gb[1] = 1.0f / (1.0f + exp(-gdn_ld(beta, t * hv + h, AT)));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 256) {
@@ -132,9 +135,9 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
         if (ib == 0) {
             const float tot = (part[0] + part[1]) + (part[2] + part[3]);
             const float rs = rsqrt(tot / float(S) + a.eps);
-            const float zz = z[t * hv * S + h * S + j];
+            const float zz = gdn_ld(z, t * hv * S + h * S + j, AT);
             const float yv = ((rs * o) * gamma[j]) * (1.0f / (1.0f + exp(-zz)));
-            y[t * hv * S + h * S + j] = yv;
+            gdn_st(y, t * hv * S + h * S + j, yv, AT);
             if (a.plane) {
                 const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f,
                                       0.00006103515625f};
@@ -164,6 +167,26 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
             y[4 * a.plane + t * (hv * S / 16) + (h * S + j) / 16] = s0 + s1;
         }
     }
+}
+
+template <int IB>
+[[max_total_threads_per_threadgroup(IB * 128)]]
+kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[buffer(1)]],
+                     device const float* qkv [[buffer(2)]], device const float* alpha [[buffer(3)]],
+                     device const float* beta [[buffer(4)]], device const float* z [[buffer(5)]],
+                     device const float* conv_w [[buffer(6)]], device const float* dt [[buffer(7)]],
+                     device const float* ssm_a [[buffer(8)]], device const float* gamma [[buffer(9)]],
+                     device float* y [[buffer(10)]], constant GdnArgs& a [[buffer(11)]],
+                     device float* hist_out [[buffer(12)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float qs[128], ks[128], vs[128];
+    threadgroup float red[IB][128];
+    threadgroup float part[32];
+    threadgroup float gb[2];
+    threadgroup float ys[128];
+    gdn_head<IB, false>(int(tg.x), state, hist, (device float*)qkv, (device float*)alpha, (device float*)beta, (device float*)z,
+                        conv_w, dt, ssm_a, gamma, y, a, hist_out, tid, sg, lane, qs, ks, vs, red, part, gb, ys);
 }
 
 template [[host_name("gdn_step")]] kernel decltype(gdn_step_t<4>) gdn_step_t<4>;
