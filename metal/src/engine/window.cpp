@@ -469,6 +469,15 @@ private:
     int lil_ = -1;
     mtl::Buffer IL_;
     std::map<std::string, IlT> il_;
+    // 0ics: STRATA_METAL_HC2=1 - the hyper-connection reads of the layers through hc2.metal (the stream norm deferred, two
+    // dispatches): IL32 copies of each read's down and up matrices and an F32 copy of its inject rows (the file's
+    // Q8_0 rows dequantized: the same values), keyed "<layer>.a" (hc_attn) / "<layer>.f" (hc_ffn)
+    struct Hc2T { size_t dq = 0, ds = 0, uq = 0, us = 0, inj = 0; };
+    bool hc2_on_ = false;
+    int lhc2_ = -1;
+    mtl::Buffer HC2_, hc2_loP_, hc2_injP_, hc2_ssP_;
+    std::map<std::string, Hc2T> hc2_;
+    void build_hc2();
     void build_il();
     // one IL32 GEMV over il_[key]: its rows to y0 / y1 / y2 (byte offset, floats between token rows)
     void gemv_il(std::vector<mtl::Dispatch>& ds, const IlT& w, const Act& x, int ntok, const mtl::Buffer& y0, size_t o0,
@@ -766,6 +775,15 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         il_on_ = e && std::atoi(e) > 0 && !stream_;
         if (il_on_) build_il();
     }
+    {
+        const char* e = std::getenv("STRATA_METAL_HC2");
+        hc2_on_ = e && std::string(e) == "1";
+        if (hc2_on_ && stream_) {
+            std::fprintf(stderr, "strata metal: STRATA_METAL_HC2 needs the whole model in memory (not the SSD stream): off\n");
+            hc2_on_ = false;
+        }
+        if (hc2_on_) build_hc2();
+    }
     ple_on_ = ss.ple.ready() && f_.find("blk.1.ple_key.weight") != nullptr;
     if (ple_on_ && T("blk.1.ple_conv1d.weight").type == ref::F32) {
         const gguf::Tensor& k = T("blk.1.ple_conv1d.weight");
@@ -852,6 +870,72 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
 // 0ics: the IL32 copies (il_gemv.metal's layout) of the projections that read the same input, made once at load from
 // the file's Q8_0 rows.  A group is skipped (its layer keeps gemv()) unless every matrix is Q8_0 with the same n_in and
 // rows a multiple of 32.
+void Window::build_hc2() {
+    const double t0 = now_ms();
+    const int NIN = HC * N;
+    // the matrix a read uses (gr_read's choice): its load-time Q8_0 copy, else the file's tensor
+    auto bytes_of = [&](const gguf::Tensor& t) -> const uint8_t* {
+        auto it = q8off_.find(t.name);
+        return it != q8off_.end() ? Q8_.as<uint8_t>() + it->second : (const uint8_t*) W_.ptr + t.offset;
+    };
+    auto is_q8 = [&](const gguf::Tensor& t) { return q8off_.count(t.name) || t.type == ref::Q8_0; };
+    struct Job { std::string key; const gguf::Tensor *dn, *up, *inj; Hc2T o; };
+    std::vector<Job> jobs;
+    size_t tot = 0, skipped = 0;
+    auto at = [&](size_t n) { const size_t o = tot; tot += (n + 255) / 256 * 256; return o; };
+    for (int l = 0; l < 48; ++l)
+        for (const char* pre : {"hc_attn", "hc_ffn"}) {
+            const std::string b = "blk." + std::to_string(l) + "." + pre;
+            const gguf::Tensor *dn = f_.find(b + "_down.weight"), *up = f_.find(b + "_up.weight"),
+                               *inj = f_.find(b + "_inject.weight"), *nm = f_.find(b + "_norm.weight");
+            const bool ok = dn && up && inj && nm && is_q8(*dn) && is_q8(*up) && nm->type == ref::F32 &&
+                            (inj->type == ref::F32 || is_q8(*inj));
+            if (!ok) { ++skipped; continue; }
+            Job j{std::to_string(l) + (pre[3] == 'a' ? ".a" : ".f"), dn, up, inj, {}};
+            j.o.dq = at((size_t) LR * NIN);
+            j.o.ds = at((size_t) LR * NIN / 32 * 2);
+            j.o.uq = at((size_t) NIN * LR);
+            j.o.us = at((size_t) NIN * LR / 32 * 2);
+            j.o.inj = at((size_t) HC * NIN * 4);
+            jobs.push_back(j);
+        }
+    if (skipped) std::fprintf(stderr, "strata metal: STRATA_METAL_HC2: %zu reads keep gr.metal (not Q8_0 down / up with F32 norm)\n", skipped);
+    HC2_ = cx_->alloc((tot + 4095) / 4096 * 4096 + 4096);
+    // rows x n_in Q8_0 (ggml rows) -> IL32: quants [rows / 32][U][32][32], then scales [rows / 32][U][32] half
+    auto il32 = [](const uint8_t* q8, int rows, int n_in, uint8_t* q, uint8_t* sc) {
+        const int U = n_in / 32;
+        for (int r = 0; r < rows; ++r)
+            for (int u = 0; u < U; ++u) {
+                const uint8_t* blk = q8 + ((size_t) r * U + u) * 34;
+                const size_t i = ((size_t) (r / 32) * U + u) * 32 + r % 32;
+                std::memcpy(q + i * 32, blk + 2, 32);
+                std::memcpy(sc + i * 2, blk, 2);
+            }
+    };
+    std::vector<std::thread> th;
+    const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    for (unsigned k = 0; k < nth; ++k)
+        th.emplace_back([&, k] {
+            for (size_t ji = k; ji < jobs.size(); ji += nth) {
+                const Job& j = jobs[ji];
+                uint8_t* B = HC2_.as<uint8_t>();
+                il32(bytes_of(*j.dn), LR, NIN, B + j.o.dq, B + j.o.ds);
+                il32(bytes_of(*j.up), NIN, LR, B + j.o.uq, B + j.o.us);
+                float* wi = (float*) (B + j.o.inj);
+                if (j.inj->type == ref::F32) std::memcpy(wi, (const uint8_t*) W_.ptr + j.inj->offset, (size_t) HC * NIN * 4);
+                else ref::dequant(ref::Q8_0, bytes_of(*j.inj), wi, (uint64_t) HC * NIN);
+            }
+        });
+    for (auto& x : th) x.join();
+    for (const Job& j : jobs) hc2_[j.key] = j.o;
+    lhc2_ = cx_->compile({"hc2.metal"}, "#define NO_GGML_COMMON 1\n");
+    hc2_loP_ = cx_->alloc(4 * 16 * MAXT * LR);
+    hc2_injP_ = cx_->alloc(4 * 16 * MAXT * HC);
+    hc2_ssP_ = cx_->alloc(4 * 16 * MAXT);
+    std::fprintf(stderr, "strata metal: HC reads through hc2.metal (STRATA_METAL_HC2): %zu reads, %.0f MB, made in %.0f ms\n",
+                 jobs.size(), tot / 1e6, now_ms() - t0);
+}
+
 void Window::build_il() {
     const double t0 = now_ms();
     struct Grp { std::string key; std::vector<const gguf::Tensor*> ts; };
@@ -969,6 +1053,40 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const gguf::Tensor& tup = T(pre + "_up.weight");
     const gguf::Tensor& tin = final_ ? tdn : T(pre + "_inject.weight");
     GrArgs a{N, HC, LR, (uint32_t) ntok, apply ? 1u : 0u, eps_};
+    // 0ics: STRATA_METAL_HC2 - the layer reads in two dispatches (hc2.metal), the same buffers in and out; the tile of
+    // feature 34 block 05 (hc2_parity --bench on the M5 Ultra): G 16 KS 8 at 1 row, G 8 KS 8 at 2-4, G 16 at 5-8 (the
+    // staged chunk fits threadgroup memory)
+    if (hc2_on_ && !final_) {
+        const size_t dot = pre.find('.', 4);
+        const std::string key = pre.substr(4, dot - 4) + (pre.compare(dot + 1, 7, "hc_attn") == 0 ? ".a" : ".f");
+        auto it = hc2_.find(key);
+        if (it != hc2_.end()) {
+            const Hc2T& h = it->second;
+            const int G = (ntok >= 2 && ntok <= 4) ? 8 : 16, KS = 8, ups = HC * N / 32 / G;
+            struct HcArgs { uint32_t n, hc, lr, apply, G, ups, plane, maxt; float eps; };
+            const HcArgs ha{N, HC, LR, apply ? 1u : 0u, (uint32_t) G, (uint32_t) ups, (uint32_t) (MAXT * N), MAXT, eps_};
+            mtl::Dispatch dd, du;
+            dd.p = P(lhc2_, "hc2_dn_" + std::to_string(KS), mtl::Constants().i(0, ntok),
+                     "hc2_dn_" + std::to_string(KS) + "#" + std::to_string(ntok));
+            dd.args = {mtl::Arg::B(HC2_, h.dq), mtl::Arg::B(HC2_, h.ds), mtl::Arg::B(HC2_, h.inj), mtl::Arg::B(R_), mtl::Arg::B(bo_),
+                       mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(hc2_loP_), mtl::Arg::B(hc2_injP_),
+                       mtl::Arg::B(hc2_ssP_), mtl::Arg::V(ha)};
+            dd.grid[0] = LR / 32 + 1;
+            dd.grid[1] = (uint32_t) G;
+            dd.tg[0] = 32 * KS;
+            dd.tg_mem = (uint32_t) (ntok * ups * 128);
+            push(ds, dd);
+            du.p = P(lhc2_, "hc2_up", mtl::Constants().i(0, ntok), "hc2_up#" + std::to_string(ntok));
+            du.args = {mtl::Arg::B(HC2_, h.uq), mtl::Arg::B(HC2_, h.us), mtl::Arg::B(hc2_loP_), mtl::Arg::B(hc2_injP_),
+                       mtl::Arg::B(hc2_ssP_), mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]),
+                       mtl::Arg::B(W_, tn.offset), mtl::Arg::B(out.b), mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(ha)};
+            du.grid[0] = N / 32;
+            du.tg[0] = 128;
+            push(ds, du);
+            cur_inj_ = 1 - cur_inj_;
+            return;
+        }
+    }
     mtl::Dispatch d1;
     d1.p = P(lib_, "gr_norm", {}, "gr_norm");
     d1.args = {mtl::Arg::B(R_), mtl::Arg::B(bo_), mtl::Arg::B(inj_[cur_inj_]), mtl::Arg::B(W_, tn.offset), mtl::Arg::B(xn_),
