@@ -54,7 +54,7 @@ bool Window::pc_setup(int C) {
         b.lib = cx_->compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal",
                               "gemv.metal", "prompt.metal"});
         b.lgdn = cx_->compile({"gdn.metal", "gdn_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
-        b.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
+        b.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal", "qsa_sel.metal"}, "#define NO_GGML_COMMON 1\n");
         b.k4 = coop_k4();
     }
     b = PromptBufs{b.lib, b.lgdn, b.lqsa, b.k4};   // (re)allocated below for the larger chunk
@@ -295,7 +295,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                               mtl::Arg::B(b.scores), mtl::Arg::V(a)},
                       (uint32_t) (((pos0 + nT) / 4 + 1 + 7) / 8), nT, 256);
             }
-            D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
+            D(P_(b.lqsa, qsa_sel3() ? "qsa_topk3" : "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
             // 0ics: fp16 split-K accumulators (QSA_PH; STRATA_METAL_QSA_PH=0: fp32) - the M5 path only
             static const bool qph_env = !(std::getenv("STRATA_METAL_QSA_PH") && std::atoi(std::getenv("STRATA_METAL_QSA_PH")) == 0);
             const bool qph = qph_env && b.k4;

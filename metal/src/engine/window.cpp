@@ -51,6 +51,13 @@ namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes); }  
 
 namespace strata::metal_engine {
 
+// 0ics: STRATA_METAL_QSA_SEL=3 - the QSA cell selection by qsa_topk3 (qsa_sel.metal: a sampled lower bound, then the
+// exact select over the candidates; the same ids) in the window and in the prompt chain; read once
+static bool qsa_sel3() {
+    static const bool on = std::getenv("STRATA_METAL_QSA_SEL") && std::atoi(std::getenv("STRATA_METAL_QSA_SEL")) == 3;
+    return on;
+}
+
 namespace {
 
 constexpr int N = 2560, HC = 4, LR = 320, NFF = 640, TOPK = 10, NEXP = 512, MAXT = 8, NVOCAB_MAX = 248320;
@@ -659,7 +666,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                          "glue.metal"});
     rcounter_ = cx_->alloc(16);
     lgdn_ = cx_->compile({"gdn.metal"}, "#define NO_GGML_COMMON 1\n");
-    lqsa_ = cx_->compile({"qsa.metal", "qsa2.metal"}, "#define NO_GGML_COMMON 1\n");
+    lqsa_ = cx_->compile({"qsa.metal", "qsa2.metal", "qsa_sel.metal"},"#define NO_GGML_COMMON 1\n");
     lsmp_ = cx_->compile({"sample.metal"}, "#define NO_GGML_COMMON 1\n");
     lple_ = cx_->compile({strata_metal::resource("STRATA_METAL_ENGINE_KERNELS", "engine-msl", STRATA_METAL_ENGINE_KERNELS_DEFAULT) + "/ple.metal"}, "#define NO_GGML_COMMON 1\n");
 
@@ -1339,7 +1346,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, const Grp* g
                 if (rec_) rec_->push_back({(int) ds.size() - 1, 2 + 4 * g});
             }
             mtl::Dispatch k;
-            k.p = P(lqsa_, "qsa_topk2", {}, "qsa_topk");
+            k.p = qsa_sel3() ? P(lqsa_, "qsa_topk3", {}, "qsa_topk3") : P(lqsa_, "qsa_topk2", {}, "qsa_topk");
             k.args = {mtl::Arg::B(scores_), mtl::Arg::B(qids_), mtl::Arg::V(a)};
             k.grid[0] = nt;
             k.tg[0] = 1024;
@@ -3038,7 +3045,7 @@ bool Window::prompt_gemm_init(std::string& err) {
     p.lib = cx_->compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "gemv.metal",
                           "prompt.metal"});
     p.lgdn = cx_->compile({"gdn.metal", "gdn_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
-    p.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
+    p.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal", "qsa_sel.metal"},"#define NO_GGML_COMMON 1\n");
     p.k4 = ::coop_k4(*cx_);
     const char* eg = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // v2 | v3 (default: v3 with the M5's layout)
     p.gu_v3 = p.dn_v3 = eg ? std::string(eg) == "v3" : p.k4;
@@ -3264,7 +3271,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                 D(PP(p.lqsa, "qsa_score_mm"), {mtl::Arg::B(p.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
                                                mtl::Arg::B(p.scores), mtl::Arg::V(a)},
                   (uint32_t) (((pos0 + T) / 4 + 1 + 63) / 64), (T + 15) / 16, 128);
-            D(PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids), mtl::Arg::V(a)}, T, 1, 1024);
+            D(PP(p.lqsa, qsa_sel3() ? "qsa_topk3" : "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids), mtl::Arg::V(a)}, T, 1, 1024);
             if (p.flash) {
                 const uint32_t nq = (uint32_t) T * 24 * 256;
                 D(PP(p.lqsa, "qsa_q_f16"), {mtl::Arg::B(p.qcur), mtl::Arg::B(p.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
