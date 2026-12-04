@@ -62,9 +62,11 @@ def main() -> None:
     summary: Final = Path(sys.argv[1])
     lines = [f"ok   tools/check cmake-cpu: {run([sys.executable, 'tools/check', '--only', 'cmake-cpu', '--scratch', '/tmp/check'], ROOT, 'cmake-cpu')}"]
     lines.append(f"ok   pytest serve/: {pytest(['serve'], TERMINAL, 'terminal/', 'pytest serve/')}")
-    tools = sorted(str(p.relative_to(ROOT)) for p in (TERMINAL / "tools").glob("test_*.py"))
-    tools += sorted(str(p.relative_to(ROOT)) for p in (ROOT / "tools").glob("test_*.py"))
-    lines.append(f"ok   pytest terminal/tools/ tools/: {pytest(tools, ROOT, '', 'pytest tools')}")
+    # from terminal/, as tools/check py-tools runs them: the conversation-cache and MTP-fetch tests start their tools
+    # relative to it. The node ids stay relative to the repository (pytest's rootdir), as EXCLUDED writes them.
+    tools = sorted(str(p) for p in (TERMINAL / "tools").glob("test_*.py"))
+    tools += sorted(str(p) for p in (ROOT / "tools").glob("test_*.py"))
+    lines.append(f"ok   pytest terminal/tools/ tools/: {pytest(tools, TERMINAL, '', 'pytest tools')}")
     lines += [f"skip {t}: {why}" for t, why in EXCLUDED.items()]
     summary.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
