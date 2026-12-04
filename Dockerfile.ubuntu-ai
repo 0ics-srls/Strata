@@ -51,9 +51,12 @@ RUN set -e; mkdir -p engine-bin; \
 
 # --- upstream's own checks: the engine's no-GPU tests and the Python suites of the server and the tools (ci/prove-0ics.py:
 # the excluded tests, each with its reason)
+# tini reaps the orphans: bash runs the last command of a RUN in its own place, so prove-0ics.py would be PID 1, and a
+# child left by an ended parent (tools/test_mtp_fetch.py OneAtATime) would stay a zombie that os.kill(pid, 0) finds alive
 FROM build AS prove
-RUN .venv/bin/pip install --no-cache-dir -r terminal/requirements-dev.txt \
-    && .venv/bin/python ci/prove-0ics.py /tmp/PROVE.txt
+RUN apt-get update && apt-get install -y --no-install-recommends tini && rm -rf /var/lib/apt/lists/* \
+    && .venv/bin/pip install --no-cache-dir -r terminal/requirements-dev.txt \
+    && tini -s -- .venv/bin/python ci/prove-0ics.py /tmp/PROVE.txt
 
 # --- final image: the runtime CUDA libraries, python3 for the venv (same Ubuntu, same /usr/bin/python3), no toolchain
 FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
