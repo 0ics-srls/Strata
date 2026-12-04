@@ -1,0 +1,74 @@
+# strata for Qwen4-35B-A3B (qwen4exp, geometry q4_lite) on a Tesla V100 (sm_70) + RTX 4090 (sm_89) box, CUDA 12.8
+# (branch qwen4-v100-4090 of 0ics-srls/Strata: upstream main 781d7d55a + PR #7774, the Qwen4 bring-up that ran on V100s).
+# Upstream ships CUDA 13 packages from sm_75: the V100 needs CUDA 12.
+#
+# Stages from NVIDIA's official CUDA 12.8 images: `build` compiles the engine (strata, -DSTRATA_GEOMETRY=q4_lite) for
+# sm_70 and sm_89, and the picture reader strata-vision on the CPU (the 0.2.25 own tower: the older binary refuses the
+# file's qwen4 tokenizer); `prove` runs upstream's tools/check steps cmake-cpu (the engine's no-GPU tests), py-serve and
+# py-tools (qwen4_split_gguf, iq_pack, the tokenizer, mtp_qwen4_rt among them); the final stage carries only
+# /opt/strata (engine, strata-vision, terminal, venv, BUILD.json, PROVE.txt = the tests that passed).
+# By hand, context = this repository:
+#   docker build -t strata-qwen4-0ics:local -f Dockerfile.ubuntu-ai .
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+# bash with pipefail: a red test piped into tee fails the stage
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LANG=C.UTF-8
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake git libatomic1 libgomp1 ninja-build \
+        python3 python3-pip python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/strata
+COPY . .
+
+RUN python3 -m venv .venv \
+    && .venv/bin/pip install --no-cache-dir --upgrade pip \
+    && .venv/bin/pip install --no-cache-dir -r terminal/requirements.txt
+
+ARG CUDA_ARCHITECTURES=70;89
+ARG STRATA_COMMIT=
+
+# STRATA_PORTABLE: the host code for an AVX2 baseline, never the build host's (GitHub runners have AVX-512, the 5600X
+# does not: v0.1.42-0ics.1 died with an illegal instruction). STRATA_EXPERIMENTAL_SM60: the engine's CUDA toolchain
+# refuses sm_70 without it (engine/cmake/backends/cuda.cmake). STRATA_NATIVE_EXPERTS and the geometry as
+# docs/QWEN4_35B.md section 1.
+RUN cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+        -DSTRATA_EXPERIMENTAL_SM60=ON -DSTRATA_PORTABLE=ON -DSTRATA_GEOMETRY=q4_lite \
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
+    && cmake --build build --target strata \
+    && cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build-vision --target strata-vision
+
+RUN set -e; mkdir -p engine-bin; \
+    exe=$(find build -type f -name strata -perm -u+x | head -1); test -n "$exe"; cp "$exe" engine-bin/strata; \
+    vis=$(find build-vision -type f -name strata-vision -perm -u+x | head -1); test -n "$vis"; cp "$vis" engine-bin/strata-vision; \
+    commit="${STRATA_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"; \
+    archs=$(echo "${CUDA_ARCHITECTURES}" | tr ';,' '  ' | awk '{for(i=1;i<=NF;i++) printf "%s%s", (i>1?",":""), $i}'); \
+    printf '{"engine": "strata", "geometry": "q4_lite", "commit": "%s", "cuda": "12.8", "archs": [%s]}\n' "$commit" "$archs" > engine-bin/BUILD.json; \
+    cat engine-bin/BUILD.json
+
+# --- upstream's own checks (tools/check): the engine's no-GPU tests and the Python suites of the server and the tools
+FROM build AS prove
+RUN .venv/bin/pip install --no-cache-dir -r terminal/requirements-dev.txt \
+    && set -e; \
+    .venv/bin/python tools/check --only cmake-cpu,py-serve,py-tools --scratch /tmp/check | tee /tmp/check.txt; \
+    { echo "== tools/check --only cmake-cpu,py-serve,py-tools"; tail -15 /tmp/check.txt; } > /tmp/PROVE.txt
+
+# --- final image: the runtime CUDA libraries, python3 for the venv (same Ubuntu, same /usr/bin/python3), no toolchain
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LANG=C.UTF-8
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates libatomic1 libgomp1 python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /opt/strata/engine-bin /opt/strata/engine
+COPY --from=build /opt/strata/terminal /opt/strata/terminal
+COPY --from=build /opt/strata/tools /opt/strata/tools
+COPY --from=build /opt/strata/.venv /opt/strata/.venv
+COPY --from=build /opt/strata/engine-bin/BUILD.json /opt/strata/BUILD.json
+COPY --from=prove /tmp/PROVE.txt /opt/strata/PROVE.txt
+WORKDIR /opt/strata
+VOLUME ["/data"]
