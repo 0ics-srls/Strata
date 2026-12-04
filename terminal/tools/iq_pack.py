@@ -451,7 +451,9 @@ def expert_layout(model: Model, src: pathlib.Path):
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
     T = {n: w[1] for n, w in model.where.items()}
-    meta = model.files[0].metadata
+    # The model's metadata, from the shard that carries it (the first): read through model.where, the only part of a
+    # Model this function uses, so a caller that lists the tensors of header-only shards keeps working.
+    meta = next((w[0].metadata for w in model.where.values() if "general.architecture" in w[0].metadata), {})
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     # An in-file MTP block is not a routing layer of the trunk: the engine's table has exactly n_layers entries
     # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40).  Its experts come from the drafter, if any.

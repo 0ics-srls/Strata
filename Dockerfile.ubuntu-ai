@@ -4,8 +4,8 @@
 #
 # Stages from NVIDIA's official CUDA 12.8 images: `build` compiles the engine (strata, -DSTRATA_GEOMETRY=q4_lite) for
 # sm_70 and sm_89, and the picture reader strata-vision on the CPU (the 0.2.25 own tower: the older binary refuses the
-# file's qwen4 tokenizer); `prove` runs upstream's tools/check steps cmake-cpu (the engine's no-GPU tests), py-serve and
-# py-tools (qwen4_split_gguf, iq_pack, the tokenizer, mtp_qwen4_rt among them); the final stage carries only
+# file's qwen4 tokenizer); `prove` runs ci/prove-0ics.py: upstream's tools/check cmake-cpu (the engine's no-GPU tests)
+# and the pytest suites of serve/ and the tools (qwen4_split_gguf, iq_pack, the tokenizer among them); the final stage carries only
 # /opt/strata (engine, strata-vision, terminal, venv, BUILD.json, PROVE.txt = the tests that passed).
 # By hand, context = this repository:
 #   docker build -t strata-qwen4-0ics:local -f Dockerfile.ubuntu-ai .
@@ -49,12 +49,11 @@ RUN set -e; mkdir -p engine-bin; \
     printf '{"engine": "strata", "geometry": "q4_lite", "commit": "%s", "cuda": "12.8", "archs": [%s]}\n' "$commit" "$archs" > engine-bin/BUILD.json; \
     cat engine-bin/BUILD.json
 
-# --- upstream's own checks (tools/check): the engine's no-GPU tests and the Python suites of the server and the tools
+# --- upstream's own checks: the engine's no-GPU tests and the Python suites of the server and the tools (ci/prove-0ics.py:
+# the excluded tests, each with its reason)
 FROM build AS prove
 RUN .venv/bin/pip install --no-cache-dir -r terminal/requirements-dev.txt \
-    && set -e; \
-    .venv/bin/python tools/check --only cmake-cpu,py-serve,py-tools --scratch /tmp/check | tee /tmp/check.txt; \
-    { echo "== tools/check --only cmake-cpu,py-serve,py-tools"; tail -15 /tmp/check.txt; } > /tmp/PROVE.txt
+    && .venv/bin/python ci/prove-0ics.py /tmp/PROVE.txt
 
 # --- final image: the runtime CUDA libraries, python3 for the venv (same Ubuntu, same /usr/bin/python3), no toolchain
 FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
